@@ -16,9 +16,11 @@ decomp.toml:
     file = "BOOT.BIN"                     # in orig/<version>/
     splat = "splat.boot.yaml"             # in config/<version>/
     relocatable = false                   # true for a PRX (prx_reloc.py)
-    text_align = 8                        # optional: alignment of the .text sections of
-                                          # its C/C++ objects (compile.py --text-align),
-                                          # when the original link aligned each function
+    section_align = { ".text" = 8 }       # optional: alignment of these sections of its
+                                          # C/C++ objects (compile.py --section-align) and,
+                                          # for .text, of its code pieces (assemble.py
+                                          # --text-align), when the original link aligned
+                                          # each of them
 
     [regions.ULES01213]                   # optional: code regions of the progress card
     "Game" = [[0x08804000, 0x0890DE38]]
@@ -42,7 +44,7 @@ decomp.toml:
 import os
 import sys
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
@@ -74,11 +76,11 @@ class Module:
     file: str
     splat: str
     relocatable: bool
-    text_align: int = 0
+    section_align: dict = field(default_factory=dict)
 
 
 MODULES: dict[str, Module] = {
-    name: Module(name, m["file"], m["splat"], m.get("relocatable", False), m.get("text_align", 0))
+    name: Module(name, m["file"], m["splat"], m.get("relocatable", False), m.get("section_align", {}))
     for name, m in CONFIG.get("modules", {}).items()
 }
 DEFAULT_MODULE: str = next(iter(MODULES), "")

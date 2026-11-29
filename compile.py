@@ -60,13 +60,14 @@ symbol of a `.gnu.linkonce.t.<name>` section, from another section, is made a
 relocation against the global or weak symbol `<name>` when that symbol is defined at
 the start of the section, so the link resolves it to the copy it keeps.
 
-`--text-align <n>` sets the alignment of every `.text` section of the object to <n>
-(mwcc writes one per function): for a module whose original link starts each
-function on that boundary, with zero words between them, while the compiler's
-sections are only 4-aligned.
+`--section-align <name>=<n>` sets the alignment of every section <name> of the
+object to <n> (mwcc writes one `.text` per function, one `.rodata` per jump table):
+for a module whose original link starts each of them on that boundary, with zero
+words between them, while the compiler's sections are only 4-aligned.
 
 usage: compile.py [--rename-section <old>=<new>[,<flags>]]... [--drop-function <name>]...
-                  [--unaligned-words] [--linkonce-symbols] [--cwd <dir>] [--text-align <n>]
+                  [--unaligned-words] [--linkonce-symbols] [--cwd <dir>]
+                  [--section-align <name>=<n>]...
                   <objcopy> <out.o> <compiler command...>
 (the compiler command must write <out.o>; with --unaligned-words it must be
 `<compiler> ... -c ... -o <out.o> ... <source>`, the source last)
@@ -345,9 +346,9 @@ def main() -> None:
     linkonce = False
     cwd = None
     depfile = None
-    text_align = None
+    aligns = []
     while argv and argv[0] in ("--rename-section", "--drop-function", "--unaligned-words",
-                               "--linkonce-symbols", "--cwd", "--depfile", "--text-align"):
+                               "--linkonce-symbols", "--cwd", "--depfile", "--section-align"):
         if argv[0] in ("--unaligned-words", "--linkonce-symbols"):
             unaligned = unaligned or argv[0] == "--unaligned-words"
             linkonce = linkonce or argv[0] == "--linkonce-symbols"
@@ -359,10 +360,10 @@ def main() -> None:
             dropped.append(argv[1])
         elif argv[0] == "--depfile":
             depfile = Path(argv[1]).resolve()
-        elif argv[0] == "--text-align":
-            if not argv[1].isdigit():
-                sys.exit(f"compile.py: --text-align {argv[1]}: expected a number")
-            text_align = argv[1]
+        elif argv[0] == "--section-align":
+            if not re.fullmatch(r"\.?[\w.]+=\d+", argv[1]):
+                sys.exit(f"compile.py: --section-align {argv[1]}: expected <name>=<n>")
+            aligns.append(argv[1])
         elif argv[0] == "--cwd":
             cwd = Path(argv[1])
             if not cwd.is_dir():
@@ -403,8 +404,8 @@ def main() -> None:
             args.append(f"--strip-symbol={UNALIGNED_LABEL}*")
         if mark_dropped(out, dropped):
             args += ["--remove-section", f"*{DROPPED}"]
-        if text_align:
-            args += ["--set-section-alignment", f".text={text_align}"]
+        for align in aligns:
+            args += ["--set-section-alignment", align]
         for rename in renames:
             # an empty section of the old name is removed above, not renamed
             args += ["--rename-section", rename if "," in rename else f"{rename},alloc,load,data,contents"]
