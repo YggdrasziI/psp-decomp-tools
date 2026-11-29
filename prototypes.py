@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the prototypes of the functions declared or defined in the C sources.
 
-Every C/C++ source of src/ is read for the declarations (`extern T f(...);`) and the
+Every C/C++ source of src/ (subfolders included) is read for the declarations (`extern T f(...);`) and the
 definitions (`T f(...) {`) of address-named functions (`func_XXXXXXXX`) and system
 imports (`sce*`). Reported:
 
@@ -16,7 +16,9 @@ imports (`sce*`). Reported:
   - a declaration without a prototype (`T f();`): the call shows no arguments.
 
 The functions already in C are read from the built ELF: run it after a build that
-matches (`ninja` ends with OK), or the counts come from the wrong code.
+matches (`ninja` ends with OK), or the counts come from the wrong code. The other
+modules of decomp.toml built for the version (overlays) are read too: their
+assembly and their ELF, so that calls between modules are checked.
 
 Usage (from the project):
   python tools/psp/prototypes.py
@@ -27,6 +29,7 @@ import collections
 import re
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import project
 from batch_units import Callees, Config
@@ -87,7 +90,7 @@ class Proto:
 
 def read_protos(src_dir: Path) -> dict[str, list[Proto]]:
     protos = collections.defaultdict(list)
-    for path in sorted(src_dir.glob("*.c*")):
+    for path in sorted(src_dir.rglob("*.c*")):
         text = path.read_text(encoding="utf-8")
         aggregates = aggregate_names(text)
         for m in PROTO.finditer(text):
@@ -130,6 +133,15 @@ def main() -> int:
     cfg = Config(args.version, args.module)
     funcs = read_functions(sorted(project.asm_dir(cfg.version, cfg.module).glob("text*.s")))
     callees = Callees(cfg, funcs)
+    # Other modules built for this version: their functions, read the same way
+    for name in project.MODULES:
+        elf = project.build_dir(cfg.version) / f"{name}.elf"
+        if name == cfg.module or not elf.exists():
+            continue
+        other_funcs = read_functions(sorted(project.asm_dir(cfg.version, name).glob("text*.s")))
+        other = Callees(SimpleNamespace(version=cfg.version, module=name, objdump=cfg.objdump), other_funcs)
+        for fname, ins in other.ins.items():
+            callees.ins.setdefault(fname, ins)
     callees.extern = {n: max(p.count for p in ps if p.known) for n, ps in protos.items()
                       if n.startswith("sce") and any(p.known for p in ps)}
     errors = check(protos, callees)
