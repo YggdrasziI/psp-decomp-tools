@@ -39,7 +39,9 @@ NAME = r"(func_[0-9A-F]{8}|sce\w+)"
 # `extern T f(args);` or `T f(args) {`, one per line
 PROTO = re.compile(r"^(?:extern\s+)?((?:const\s+|unsigned\s+|signed\s+)?\w+[\s\*]*?)\s*\b" + NAME
                    + r"\(([^()]*)\)\s*([;{])", re.M)
-FLOAT = re.compile(r"^(?:const\s+)?(float|double|f32|f64)\b(?![\s\w]*\*)")
+FLOAT = re.compile(r"^(?:const\s+)?(float|f32)\b(?![\s\w]*\*)")
+# The Allegrex FPU is single precision: a double goes in a pair of integer registers
+DOUBLE = re.compile(r"^(?:const\s+)?(double|f64)\b(?![\s\w]*\*)")
 
 
 TYPEDEF_AGGREGATE = re.compile(r"\btypedef\s+(?:struct|union)\b[^{;]*\{")
@@ -77,9 +79,10 @@ class Proto:
 
     @property
     def int_count(self) -> int:
-        """Arguments passed in integer registers (floats go to $f12+), with the hidden
-        result address of a struct returned by value."""
-        return self.hidden + sum(1 for x in self.params if not FLOAT.match(x) and x != "...")
+        """Integer registers taken by the arguments (floats go to $f12+, a double takes
+        two), with the hidden result address of a struct returned by value."""
+        return self.hidden + sum(2 if DOUBLE.match(x) else 1 for x in self.params
+                                 if not FLOAT.match(x) and x != "...")
 
     def where(self) -> str:
         return f"{self.path.relative_to(project.ROOT).as_posix()}:{self.line}"
