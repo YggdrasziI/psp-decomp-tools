@@ -189,7 +189,7 @@ def main() -> None:
             exact, loose, syms, nums = shape(insns)
             hit = None
             tpl = exact_t.get(exact)
-            if tpl and (ren := one_to_one((t, c) for ts, cs in zip(tpl[2], syms) for t, c in zip(ts, cs))):
+            if tpl and (ren := one_to_one((t, c) for ts, cs in zip(tpl[2], syms) for t, c in zip(ts, cs))) is not None:
                 hit = (tpl, ren, {})
             elif args.constants:
                 for tpl in loose_t.get(loose, []):
