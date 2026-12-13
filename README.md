@@ -61,6 +61,7 @@ Tools
 | `gcc_sched_scan.py`, `gcc_sched_build.sh` | Find a retail GCC's instruction latencies: one compiler per variant of the scheduling description, each scored with `library_sweep.py` |
 | `gcc_rtl_trace.py` | Scheduler trace, register dispositions or any RTL pass dump of one function (GCC) |
 | `unit_candidates.py`, `tu_ends.py` | Find the next functions to decompile and translation-unit ends |
+| `clone_units.py` | Find the functions still in assembly whose code is that of a function already in C apart from its symbols, and write their sources from that unit's source with the symbols renamed |
 | `batch_units.py` | Decompile small functions in batches (m2c drafts, tail-call forwarders), keep the matching ones as units (`[batch]` in `decomp.toml`) |
 | `prototypes.py` | Check that the C sources give each function one argument count, no fewer than it reads, and no unprototyped declarations |
 | `ghidra_sync.py`, `ghidra/SyncSymbols.java` | Push the splat symbols to a Ghidra project (ghidra-allegrex) headless |
