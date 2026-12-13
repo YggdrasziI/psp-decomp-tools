@@ -222,6 +222,8 @@ def main() -> None:
                       lambda m: ren[m.group(1)], text)
         # the template's header comment describes the template: replace it
         text = re.sub(r"^\s*/\*.*?\*/\s*\n", "", text, count=1, flags=re.S)
+        # a one-line comment giving the template's own range under the new name
+        text = re.sub(r"^/\* %s: 0x[0-9A-Fa-f]+-0x[0-9A-Fa-f]+ [^\n]*\*/\n" % re.escape(fname), "", text, flags=re.M)
         if diff:
             text = put_constants(text, diff)
         how = "with other symbols" + (" and constants" if diff else "")
