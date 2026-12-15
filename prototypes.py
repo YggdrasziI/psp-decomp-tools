@@ -2,11 +2,23 @@
 """Check the prototypes of the functions declared or defined in the C sources.
 
 Every C/C++ source of src/ (subfolders included) is read for the declarations (`extern T f(...);`) and the
-definitions (`T f(...) {`) of address-named functions (`func_XXXXXXXX`) and system
-imports (`sce*`). Reported:
+definitions (`T f(...) {`) of address-named functions (`func_XXXXXXXX`, with the
+`_<module>` suffix of the overlays) and system imports (`sce*`). Reported:
 
   - a function declared with different argument counts in different files, or with a
     count different from its C definition;
+  - a function declared with return or argument types that the code does not treat
+    the same way: size (8, 16, 32 or 64 bits), signedness below 32 bits (the
+    extension differs), float against integer, void against a value. Types of one
+    size and register class (s32, u32, int, pointers, enums) count as one: they do
+    not change how the value is passed. Typedefs are resolved in the file that uses
+    them (and in include/); a type not resolved is not compared. Integer and float
+    arguments are compared each in their own order (floats go to $f12 and up
+    whatever their rank). Each one is compared with the C definition when there is
+    one, else with the first declaration. A difference is not always a mistake: a
+    caller may match only with the type it declares (the declared type changes its
+    code), so check with a build before aligning one, and keep the cases that must
+    stay in the baseline (--save);
   - a declaration or definition with fewer integer arguments than the function
     reads (argument registers $a0-$a3, $t0-$t3 read before written anywhere in the
     function, see batch_units.Callees.reads): the missing ones are passed without
@@ -20,8 +32,14 @@ matches (`ninja` ends with OK), or the counts come from the wrong code. The othe
 modules of decomp.toml built for the version (overlays) are read too: their
 assembly and their ELF, so that calls between modules are checked.
 
+Known problems can be set aside: `--save` writes the current ones as the baseline
+(build/<version>/prototypes_base.txt); later runs print every problem but report
+as new, and fail on, only those not in the baseline. A problem is identified by its
+first line, without line numbers.
+
 Usage (from the project):
-  python tools/psp/prototypes.py
+  python tools/psp/prototypes.py          # list the problems, fail on new ones
+  python tools/psp/prototypes.py --save   # save the current problems as the baseline
 """
 
 import argparse
@@ -35,13 +53,71 @@ import project
 from batch_units import Callees, Config
 from unit_candidates import read_functions
 
-NAME = r"(func_[0-9A-F]{8}|sce\w+)"
+NAME = r"(func_[0-9A-F]{8}(?:_\w+)?|sce\w+)"
 # `extern T f(args);` or `T f(args) {`, one per line
 PROTO = re.compile(r"^(?:extern\s+)?((?:const\s+|unsigned\s+|signed\s+)?\w+[\s\*]*?)\s*\b" + NAME
                    + r"\(([^()]*)\)\s*([;{])", re.M)
 FLOAT = re.compile(r"^(?:const\s+)?(float|f32)\b(?![\s\w]*\*)")
 # The Allegrex FPU is single precision: a double goes in a pair of integer registers
 DOUBLE = re.compile(r"^(?:const\s+)?(double|f64)\b(?![\s\w]*\*)")
+
+
+# `typedef T Name;` (no braces nor parentheses), one per statement
+TYPEDEF_SIMPLE = re.compile(r"\btypedef\s+([^{}();]*?)\s*\b(\w+)\s*;")
+# Classes of the base types: how a value of that type is passed and extended
+BASE_CLASS = {
+    "void": "void",
+    "char": "char",  # signedness depends on the compiler: compared by size only
+    "s8": "s8", "signed char": "s8",
+    "u8": "u8", "unsigned char": "u8",
+    "s16": "s16", "short": "s16", "signed short": "s16", "short int": "s16",
+    "u16": "u16", "unsigned short": "u16", "unsigned short int": "u16",
+    "s32": "w32", "int": "w32", "signed": "w32", "signed int": "w32", "long": "w32",
+    "long int": "w32", "u32": "w32", "unsigned": "w32", "unsigned int": "w32",
+    "unsigned long": "w32", "size_t": "w32",
+    "s64": "w64", "u64": "w64", "long long": "w64", "unsigned long long": "w64",
+    "f32": "f32", "float": "f32", "f64": "f64", "double": "f64",
+}
+SIZE = {"char": 8, "s8": 8, "u8": 8, "s16": 16, "u16": 16}
+
+
+def type_class(t: str, typedefs: dict[str, str], aggregates: set[str], depth: int = 0) -> str | None:
+    """Class of a C type (BASE_CLASS values, "agg" for a struct by value), None if not known."""
+    t = re.sub(r"\b(const|volatile|register|static|extern|inline)\b", " ", t)
+    if "*" in t or "[" in t:
+        return "w32"
+    t = " ".join(t.split())
+    if t in BASE_CLASS:
+        return BASE_CLASS[t]
+    if t.startswith("enum "):
+        return "w32"
+    if t.startswith(("struct ", "union ")) or t in aggregates:
+        return "agg"
+    if t in typedefs and depth < 8:
+        return type_class(typedefs[t], typedefs, aggregates, depth + 1)
+    return None
+
+
+def same_class(a: str | None, b: str | None) -> bool:
+    if a is None or b is None or a == b:
+        return True
+    # plain char against s8 or u8: the signedness of char is not known here
+    return "char" in (a, b) and SIZE.get(a) == SIZE.get(b) == 8
+
+
+def param_type(param: str) -> str:
+    """Type of a parameter: `char *p` -> `char *`, `s32` -> `s32`."""
+    p = param.replace("*", " * ").split()
+    if len(p) > 1 and re.fullmatch(r"\w+", p[-1]) and p[-1] not in BASE_CLASS \
+            and " ".join(p[:-1]) not in ("unsigned", "signed", "long", "short", "struct", "union", "enum",
+                                         "const struct", "const union", "const enum") \
+            and p[-1] not in ("int", "char", "long", "short"):
+        p = p[:-1]
+    return " ".join(p)
+
+
+def read_typedefs(text: str) -> dict[str, str]:
+    return {m.group(2): m.group(1) for m in TYPEDEF_SIMPLE.finditer(text)}
 
 
 TYPEDEF_AGGREGATE = re.compile(r"\btypedef\s+(?:struct|union)\b[^{;]*\{")
@@ -63,7 +139,7 @@ def aggregate_names(text: str) -> set[str]:
 
 class Proto:
     def __init__(self, ret: str, params: str, path: Path, line: int, definition: bool,
-                 aggregates: set[str] = frozenset()):
+                 aggregates: set[str] = frozenset(), typedefs: dict[str, str] | None = None):
         self.ret = " ".join(ret.split()).replace(" *", "*")
         p = params.strip()
         self.known = p != ""  # `f()` in C: no prototype
@@ -72,6 +148,12 @@ class Proto:
         # a struct returned by value: its address comes first, in $a0
         self.hidden = "*" not in self.ret and (self.ret in aggregates
                                                or re.match(r"(struct|union)\b", self.ret) is not None)
+        typedefs = typedefs or {}
+        self.ret_class = type_class(self.ret, typedefs, aggregates)
+        self.param_classes = [type_class(param_type(x), typedefs, aggregates) if x != "..." else "..."
+                              for x in self.params]
+        self.int_classes = [c for c in self.param_classes if c not in ("f32", "...")]
+        self.float_classes = [c for c in self.param_classes if c == "f32"]
 
     @property
     def count(self) -> int:
@@ -91,18 +173,46 @@ class Proto:
         return f"{self.ret} {name}({', '.join(self.params) or 'void'})"
 
 
-def read_protos(src_dir: Path) -> dict[str, list[Proto]]:
+def read_protos(src_dir: Path, include_dir: Path | None = None) -> dict[str, list[Proto]]:
     protos = collections.defaultdict(list)
+    common_typedefs, common_aggregates = {}, set()
+    for path in sorted(include_dir.rglob("*.h")) if include_dir and include_dir.exists() else []:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        common_typedefs.update(read_typedefs(text))
+        common_aggregates |= aggregate_names(text)
     for path in sorted(src_dir.rglob("*.c*")):
         text = path.read_text(encoding="utf-8")
-        aggregates = aggregate_names(text)
+        aggregates = common_aggregates | aggregate_names(text)
+        typedefs = common_typedefs | read_typedefs(text)
         for m in PROTO.finditer(text):
             if m.group(1).strip() in ("return", "else"):
                 continue
             line = text.count("\n", 0, m.start()) + 1
             protos[m.group(2)].append(Proto(m.group(1), m.group(3), path, line, m.group(4) == "{",
-                                            aggregates))
+                                            aggregates, typedefs))
     return protos
+
+
+def type_mismatches(name: str, known: list[Proto], ref: Proto | None) -> list[str]:
+    """Return or argument types handled differently by the code (same argument count)."""
+    ref = ref or known[0]
+    errors = []
+    # Floats go to $f12 and up whatever their rank: integer and float arguments are
+    # compared each in their own order
+    n_int, n_float = len(ref.int_classes), len(ref.float_classes)
+    if any(len(p.int_classes) != n_int or len(p.float_classes) != n_float for p in known):
+        return [f"{name}: float and integer arguments differ\n" + "\n".join(
+            f"  {p.where()}: {p.text(name)}{'  (definition)' if p.definition else ''}" for p in known)]
+    slots = [("return type", lambda p: p.ret_class)] + [
+        (f"integer argument {i + 1} type", lambda p, i=i: p.int_classes[i]) for i in range(n_int)] + [
+        (f"float argument {i + 1} type", lambda p, i=i: p.float_classes[i]) for i in range(n_float)]
+    for what, get in slots:
+        bad = [p for p in known if p is not ref and not same_class(get(p), get(ref))]
+        if bad:
+            lines = [f"  {p.where()}: {p.text(name)}{'  (definition)' if p.definition else ''}"
+                     for p in [ref] + bad]
+            errors.append(f"{name}: {what}s differ\n" + "\n".join(lines))
+    return errors
 
 
 def check(protos: dict[str, list[Proto]], callees: Callees | None) -> list[str]:
@@ -116,6 +226,8 @@ def check(protos: dict[str, list[Proto]], callees: Callees | None) -> list[str]:
             lines = [f"  {p.where()}: {p.text(name)}{'  (definition)' if p.definition else ''}"
                      for p in known if ref is None or p.count != ref.count or p is ref]
             errors.append(f"{name}: argument counts differ\n" + "\n".join(lines))
+        elif len(known) > 1:
+            errors += type_mismatches(name, known, defs[0] if defs else None)
         if callees and name.startswith("func_"):
             low = callees.reads(name)
             for p in known:
@@ -130,9 +242,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", default=project.DEFAULT_VERSION)
     ap.add_argument("--module", default=project.DEFAULT_MODULE)
+    ap.add_argument("--save", action="store_true", help="save the current problems as the baseline")
     args = ap.parse_args()
 
-    protos = read_protos(project.ROOT / "src")
+    protos = read_protos(project.ROOT / "src", project.ROOT / "include")
     cfg = Config(args.version, args.module)
     funcs = read_functions(sorted(project.asm_dir(cfg.version, cfg.module).glob("text*.s")))
     callees = Callees(cfg, funcs)
@@ -148,11 +261,25 @@ def main() -> int:
     callees.extern = {n: max(p.count for p in ps if p.known) for n, ps in protos.items()
                       if n.startswith("sce") and any(p.known for p in ps)}
     errors = check(protos, callees)
+    base_path = project.build_dir(cfg.version) / "prototypes_base.txt"
+    if args.save:
+        base_path.parent.mkdir(parents=True, exist_ok=True)
+        base_path.write_text("".join(f"{problem_key(e)}\n" for e in errors), encoding="utf-8")
+        print(f"Saved {len(errors)} problem(s) to {base_path}")
+        return 0
+    base = set(base_path.read_text(encoding="utf-8").splitlines()) if base_path.exists() else set()
+    new = [e for e in errors if problem_key(e) not in base]
     for e in errors:
-        print(e)
+        print(("NEW " if base and e in new else "") + e)
     n_decl = sum(len(v) for v in protos.values())
-    print(f"{len(protos)} functions, {n_decl} declarations or definitions, {len(errors)} problem(s)")
-    return 1 if errors else 0
+    print(f"{len(protos)} functions, {n_decl} declarations or definitions, {len(errors)} problem(s)"
+          + (f", {len(new)} new since the baseline" if base else ""))
+    return 1 if new else 0
+
+
+def problem_key(error: str) -> str:
+    """First line of a problem without line numbers: stays the same when lines move."""
+    return re.sub(r"(\.\w+):\d+", r"\1", error.splitlines()[0])
 
 
 if __name__ == "__main__":
