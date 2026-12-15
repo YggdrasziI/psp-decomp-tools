@@ -54,8 +54,8 @@ from batch_units import Callees, Config
 from unit_candidates import read_functions
 
 NAME = r"(func_[0-9A-F]{8}(?:_\w+)?|sce\w+)"
-# `extern T f(args);` or `T f(args) {`, one per line
-PROTO = re.compile(r"^(?:extern\s+)?((?:const\s+|unsigned\s+|signed\s+)?\w+[\s\*]*?)\s*\b" + NAME
+# `extern T f(args);`, `extern "C" T f(args) {` or `T f(args) {`, one per line
+PROTO = re.compile(r"^(?:extern\s+(?:\"C\"\s+)?)?((?:const\s+|unsigned\s+|signed\s+)?\w+[\s\*]*?)\s*\b" + NAME
                    + r"\(([^()]*)\)\s*([;{])", re.M)
 FLOAT = re.compile(r"^(?:const\s+)?(float|f32)\b(?![\s\w]*\*)")
 # The Allegrex FPU is single precision: a double goes in a pair of integer registers
@@ -161,10 +161,19 @@ class Proto:
 
     @property
     def int_count(self) -> int:
-        """Integer registers taken by the arguments (floats go to $f12+, a double takes
-        two), with the hidden result address of a struct returned by value."""
-        return self.hidden + sum(2 if DOUBLE.match(x) else 1 for x in self.params
-                                 if not FLOAT.match(x) and x != "...")
+        """Integer registers taken by the arguments, with the hidden result address
+        of a struct returned by value first. Floats go to $f12 and up; a 64-bit
+        value (long long, double) takes an aligned pair: $a2-$a3 after one 32-bit
+        argument, $a1 left unused."""
+        n = int(self.hidden)
+        for x, c in zip(self.params, self.param_classes):
+            if FLOAT.match(x) or x == "...":
+                continue
+            if DOUBLE.match(x) or c in ("w64", "f64"):
+                n += n % 2 + 2
+            else:
+                n += 1
+        return n
 
     def where(self) -> str:
         return f"{self.path.relative_to(project.ROOT).as_posix()}:{self.line}"
