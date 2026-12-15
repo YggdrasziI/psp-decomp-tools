@@ -99,6 +99,11 @@ KR_DECL = re.compile(r"^(?:extern )?\w[\w ]*?\**\s*(\w+)\(\);$", re.M)
 # argument registers, EABI: $a0-$a3 then $t0-$t3
 AREGS = ["$a0", "$a1", "$a2", "$a3", "$t0", "$t1", "$t2", "$t3"]
 FARGS = [f"$f{i}" for i in range(12, 20)]  # float arguments, EABI
+# stores and moves to coprocessors: every register operand is read
+STORES = {"sb", "sh", "sw", "swl", "swr", "sc", "swc1", "sdc1", "swc2", "sdc2", "sv.s", "sv.q",
+          "svl.q", "svr.q", "usv.q"}
+MOVE_TO = {"mtc0", "mtc1", "mtc2", "ctc1", "ctc2", "mtv", "mtvc"}
+BRANCHES = {"j", "jal", "jr", "jalr"}
 NO_DEST = {"mult", "multu", "div", "divu", "madd", "maddu", "msub", "msubu", "mthi", "mtlo"}
 ADDR_SYM = re.compile(r"_([0-9A-F]{8})$")
 
@@ -1012,6 +1017,7 @@ class Callees:
 
     def __init__(self, cfg: Config, asm_funcs: list[dict]):
         self.ins = {f["name"]: f["ins"] for f in asm_funcs}
+        self.start = {f["name"]: f["addr"] for f in asm_funcs}  # address of the first instruction
         self.extern = {}  # argument counts of imports, set by the caller
         elf = project.build_dir(cfg.version) / f"{cfg.module}.elf"
         if not elf.exists():
@@ -1020,8 +1026,10 @@ class Callees:
                               capture_output=True, text=True).stdout
         cur = None
         for line in dump.splitlines():
-            if m := re.match(r"^[0-9a-f]+ <(.*)>:", line):
-                cur = None if m.group(1) in self.ins else self.ins.setdefault(m.group(1), [])
+            if m := re.match(r"^([0-9a-f]+) <(.*)>:", line):
+                cur = None if m.group(2) in self.ins else self.ins.setdefault(m.group(2), [])
+                if cur is not None:
+                    self.start[m.group(2)] = int(m.group(1), 16)
             elif cur is not None and (m := re.match(r"^\s+[0-9a-f]+:\s+(\S+)\s*(.*)$", line)):
                 # objdump writes registers without '$' and jump targets as '<func_X>'
                 text = re.sub(r"\b(zero|at|v[01]|a[0-3]|t[0-9]|s[0-8]|k[01]|gp|sp|fp|ra)\b", r"$\1",
@@ -1063,16 +1071,25 @@ class Callees:
         return max([AREGS.index(r) + 1 for r in read] + [0])
 
     def reads(self, name: str, depth: int = 0):
-        """Argument registers read anywhere before written (in code order): a lower
-        bound of the argument count of a function, None for a variadic one.
+        """Argument registers read before being written: a lower bound of the
+        argument count of a function, None for a variadic one.
 
-        Unlike count(), the scan goes on past calls, so arguments read on a path
-        that skips the first call are seen; a tail jump (`j func_X`) adds what that
-        function reads, when known.
+        A register counts when it is read before written both in code order
+        (reads_in_order) and along the control flow (reads_in_flow). Each alone
+        takes registers for arguments: code order a loop entered at its bottom,
+        control flow a variable set and used under the same condition (the
+        paths it cannot tell apart).
         """
         ins = self.ins.get(name)
         if not ins or depth > 3 or self.variadic(ins):
             return None
+        read = self.reads_in_order(name, depth) & self.reads_in_flow(name, depth)
+        return max([AREGS.index(r) + 1 for r in read] + [0])
+
+    def reads_in_order(self, name: str, depth: int = 0) -> set[str]:
+        """Argument registers read anywhere before written, in code order. The scan
+        goes on past calls; a tail jump (`j func_X`) adds what func_X reads."""
+        ins = self.ins[name]
         written, read = set(), set()
 
         def step(op, ops):
@@ -1094,7 +1111,119 @@ class Callees:
                 read.update(r for r in AREGS[:n] if r not in written)
                 continue
             step(op, ops)
-        return max([AREGS.index(r) + 1 for r in read] + [0])
+        return read
+
+    def reads_in_flow(self, name: str, depth: int = 0) -> set[str]:
+        """Argument registers live at the entry of a function, along its control
+        flow: branches, their delay slots, branch-likely slots that run only when
+        taken. A call (`jal func_X`) is passed over; a tail jump (`j func_X`, or a
+        branch to another function) reads what func_X reads; a jump to a symbol
+        inside the function is followed; a jump through a register other than $ra
+        (jump table) leads to every instruction nothing else leads to (the cases)."""
+        ins = self.ins[name]
+
+        def callee_reads(target):
+            if target.startswith("func_"):
+                return self.reads(target, depth + 1) or 0
+            return self.extern.get(target) or 0
+
+        # nodes: (uses, defs, successors); EXIT = -1
+        nodes, first, pending = [], {}, []  # pending: (node, instruction index of a target)
+
+        def node(uses=(), defs=(), succ=None):
+            nodes.append((set(uses), set(defs), succ if succ is not None else []))
+            return len(nodes) - 1
+
+        def is_branch(op):
+            return op in BRANCHES or op.startswith("b") and op not in ("break", "bitrev")
+
+        def effect(op, ops):
+            if not ops:
+                return set(), set()
+            if is_branch(op) or op in STORES or op in NO_DEST:
+                return set(regs_of(ops)), set()
+            if op in MOVE_TO:
+                return set(regs_of(ops[:1])), set()
+            return set(regs_of(ops[1:])), set(regs_of(ops[:1]))
+
+        def target_index(ops):
+            t = ops[-1] if ops else ""
+            # a local label, an objdump address, or a symbol inside this function
+            m = (re.match(r"\.L([0-9A-Fa-f]{8})", t) or re.match(r"([0-9a-f]+) <", t)
+                 or re.match(r"func_([0-9A-F]{8})(?:_\w+)?$", t))
+            if not m or self.start.get(name) is None:
+                return None
+            k = (int(m.group(1), 16) - self.start[name]) // 4
+            return k if 0 <= k < len(ins) else None
+
+        k = 0
+        links = []  # (node, instruction index): edge to the first node of that instruction
+        tables = []  # delay slot nodes of jumps through a register other than $ra
+        dead = set()  # copies left by a branch-likely: never run
+        while k < len(ins):
+            op, ops = ins[k]
+            first[k] = len(nodes)
+            if not is_branch(op) or k + 1 >= len(ins):
+                links.append((node(*effect(op, ops)), k + 1))
+                k += 1
+                continue
+            likely = op.startswith("b") and op.endswith("l") and op not in ("bal", "bgezal", "bltzal")
+            if likely and (t := target_index(ops)) and ins[t - 1] == ins[k + 1]:
+                # the compiler moved the target's first instruction into the slot
+                # and left the original before the target, where nothing leads
+                dead.add(t - 1)
+            dop, dops = ins[k + 1]
+            uses = set(regs_of(ops[:1])) if op in ("jr", "jalr") else set(effect(op, ops)[0]) if op.startswith("b") else set()
+            a = node(uses)
+            first[k + 1] = len(nodes)
+            d = node(*effect(dop, dops))
+            nodes[a][2].append(d)
+            after = k + 2
+            local = ops and (ops[-1].startswith(".") or re.match(r"[0-9a-f]+ <", ops[-1]) is not None)
+            if op in ("jal", "jalr", "bal", "bgezal", "bltzal"):
+                # A call reads nothing here: what a callee reads is a lower bound of
+                # its own, an overestimate there would spread to every caller. The
+                # argument registers are not taken as clobbered either: compiled
+                # code writes them again before reading, hand-written code may not.
+                links.append((d, after))
+            elif op == "jr":
+                if ops[:1] != ["$ra"]:
+                    tables.append(d)  # jump table: linked below to the case entries
+            elif op == "j" and not local and target_index(ops) is None:
+                nodes[d][2].append(node(AREGS[:callee_reads(ops[0]) if ops else 0]))
+            else:
+                t = target_index(ops)
+                if t is not None:
+                    links.append((d, t))
+                elif ops and not local and not re.match(r"\$", ops[-1]):
+                    # a branch to another function: a tail jump taken on a condition
+                    nodes[d][2].append(node(AREGS[:callee_reads(ops[-1])]))
+                if op not in ("b", "j") and not (op == "beq" and ops[:2] == ["$zero", "$zero"]):
+                    if likely:
+                        links.append((a, after))  # not taken: the slot is skipped
+                    else:
+                        links.append((d, after))
+            k += 2
+        for n, t in links:
+            if t in first:
+                nodes[n][2].append(first[t])
+        if tables:
+            # the cases of a jump table are the instructions no other one leads to
+            reached = {j for _, _, succ in nodes for j in succ} | {0}
+            entries = [first[t] for t in sorted(first) if first[t] not in reached and t not in dead]
+            for d in tables:
+                nodes[d][2].extend(entries)
+        live = [set() for _ in nodes]
+        changed = True
+        while changed:
+            changed = False
+            for i in range(len(nodes) - 1, -1, -1):
+                uses, defs, succ = nodes[i]
+                out = set().union(*(live[j] for j in succ)) if succ else set()
+                new = uses | (out - defs)
+                if new != live[i]:
+                    live[i], changed = new, True
+        return live[0] & set(AREGS) if nodes else set()
 
     def freads(self, name: str, depth: int = 0):
         """Float argument registers ($f12-$f19) read anywhere before written, as
