@@ -55,6 +55,7 @@ Tools
 | `reloc_overrides.py` | `MIPS_NONE` overrides for constants spimdisasm mistook for addresses (PRX only) |
 | `vfpu_words.py`, `assemble.py` | Assemble splat output with GNU as: VFPU and Allegrex-only instructions become `.word` |
 | `compile.py` | Run a compiler, then drop empty allocated sections; `--depfile`: header dependencies for ninja (GCC `-MD`), also for a compiler run in another directory or under WSL |
+| `link.py` | Run GNU ld on a splat script with short object names: same ELF, 6 to 10 times faster on modules of 1,400 to 2,700 objects, where ld spends its time comparing long paths |
 | `lmgr_patch.py` | Let Metrowerks compilers run natively on Windows (FLEXlm checkout stubbed, as wibo does); applied by `download_tool.py` |
 | `compiler_probe.py` | Compile a probe file and compare its `func_XXXXXXXX` functions with the original |
 | `find_functions.py`, `library_sweep.py` | Find the functions of a compiled object in the original by content; compile a whole library directory and count the identical functions (score of a compiler, flag set or source revision); `--inline <lo> <hi>` also scores the inline functions and template instances (`.gnu.linkonce.t.*`) |
