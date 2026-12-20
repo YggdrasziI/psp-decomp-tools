@@ -35,7 +35,10 @@ its Linux install) are left out.
 A third-party source kept unmodified may hold functions the original link dropped
 (unused ones): `--drop-function <name>` removes the function's own section from the
 object, with its relocations and the sections that only describe it. It needs a
-compiler that gives each function its own section (Metrowerks does).
+compiler that gives each function its own section (Metrowerks does). <name> may also
+be a data object with a section of its own (an unused table or version string). The
+local data that only dropped sections refer to (their strings, constants and jump
+tables) goes with them.
 
 A GCC built with the Sony binutils 2.14 assembler of the PSP SDK 1.3.1 (`allegrex
 (mips2)`) cannot assemble the unaligned loads and stores `lwl`, `lwr`, `swl`, `swr`
@@ -82,7 +85,7 @@ from pathlib import Path
 
 SHF_ALLOC = 0x2
 SHT_SYMTAB, SHT_REL = 2, 9
-STT_FUNC, STT_SECTION = 2, 3
+STT_OBJECT, STT_FUNC, STT_SECTION = 1, 2, 3
 STB_GLOBAL, STB_WEAK = 1, 2
 R_MIPS_32 = 2
 # suffix of the sections to remove: several sections of an object can share a name
@@ -237,7 +240,8 @@ def mark_dropped(path: Path, functions: list[str]) -> bool:
     - the section that holds each of `functions`, the relocation sections that apply
       to a marked section, and the non-allocated sections whose relocations refer to
       a symbol of a marked section (Metrowerks' per-function `.mwcats`). An allocated
-      section that refers to a dropped function is an error: the function is used."""
+      section that refers to a dropped function is an error: the function is used;
+    - the allocated sections without a global symbol that only marked sections refer to."""
     d = bytearray(path.read_bytes())
     shoff, = struct.unpack_from("<I", d, 0x20)
     shentsize, shnum, shstrndx = struct.unpack_from("<HHH", d, 0x2E)
@@ -252,20 +256,34 @@ def mark_dropped(path: Path, functions: list[str]) -> bool:
         symtab = next(i for i, h in enumerate(headers) if h[1] == SHT_SYMTAB)
         symbols = [struct.unpack_from("<IIIBBH", d, headers[symtab][4] + k * 16)
                    for k in range(headers[symtab][5] // 16)]
-        code = {}  # section -> names of its functions
+        code = {}  # section -> names of its functions and objects
+        shared = set()  # sections with a symbol other objects can use
         for name, _value, _size, info, _other, shndx in symbols:
-            if info & 0xF == STT_FUNC and 0 < shndx < shnum:
+            if info & 0xF in (STT_FUNC, STT_OBJECT) and 0 < shndx < shnum:
                 code.setdefault(shndx, []).append(string(headers[symtab][6], name))
+            if info >> 4 in (STB_GLOBAL, STB_WEAK):
+                shared.add(shndx)
+        users = {}  # allocated section -> the allocated sections that refer to it
+        for h in headers:
+            if h[1] == SHT_REL and headers[h[7]][2] & SHF_ALLOC:
+                for k in range(h[5] // 8):
+                    target = symbols[struct.unpack_from("<I", d, h[4] + k * 8 + 4)[0] >> 8][5]
+                    if 0 < target < shnum and target != h[7]:
+                        users.setdefault(target, set()).add(h[7])
         for function in functions:
             found = [shndx for shndx, names in code.items() if function in names]
             if len(found) != 1:
-                sys.exit(f"compile.py: --drop-function {function}: {len(found)} function symbols in {path}")
+                sys.exit(f"compile.py: --drop-function {function}: {len(found)} symbols in {path}")
             if len(code[found[0]]) != 1:
-                sys.exit(f"compile.py: --drop-function {function}: its section holds other functions")
+                sys.exit(f"compile.py: --drop-function {function}: its section holds other symbols")
             marked.add(found[0])
         grown = True
         while grown:
             grown = False
+            for i, used_by in users.items():
+                if i not in marked and i not in shared and headers[i][2] & SHF_ALLOC and used_by <= marked:
+                    marked.add(i)
+                    grown = True
             for i, h in enumerate(headers):
                 if h[1] != SHT_REL or i in marked:
                     continue
