@@ -49,6 +49,15 @@ def compiler_url(tag: str) -> str:
     return f"https://github.com/decompme/compilers/releases/download/compilers/{tag}.tar.gz"
 
 
+def psp_gcc_url(tag: str) -> str:
+    # old homebrew psp-gcc (cc1, driver, gas) of this repository's releases, built by
+    # .github/workflows/psp-gcc.yml; the tag is psp-gcc-<gcc>-<ref>
+    version = tag.split("-")[2]
+    ext = "zip" if platform.system == "windows" else "tar.gz"
+    return (f"https://github.com/YggdrasziI/psp-decomp-tools/releases/download/{tag}/"
+            f"psp-gcc-{version}-{platform.system}.{ext}")
+
+
 def pspdecrypt_url(tag: str) -> str:
     # John-K/pspdecrypt (GPL-3.0), run by a project's extract script on an encrypted
     # EBOOT.BIN; only downloaded, never copied into a repository
@@ -62,6 +71,7 @@ TOOLS = {
     "wibo": wibo_url,
     "objdiff": objdiff_url,
     "pspdecrypt": pspdecrypt_url,
+    "psp-gcc": psp_gcc_url,
 }
 
 
