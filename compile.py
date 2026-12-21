@@ -68,9 +68,16 @@ object to <n> (mwcc writes one `.text` per function, one `.rodata` per jump tabl
 for a module whose original link starts each of them on that boundary, with zero
 words between them, while the compiler's sections are only 4-aligned.
 
+`--e-flags <hex>` writes <hex> as the ELF header flags of the object. A GCC with
+the Allegrex patch marks its objects with machine 0xa2, which a later objdump reads
+as another CPU (Loongson gs464); GNU ld copies it into the linked ELF, and tools that
+disassemble that ELF (prototypes.py) then decode some words differently. The flags
+of the other objects of the link keep the disassembly as it was; the image is the
+same either way.
+
 usage: compile.py [--rename-section <old>=<new>[,<flags>]]... [--drop-function <name>]...
                   [--unaligned-words] [--linkonce-symbols] [--cwd <dir>]
-                  [--section-align <name>=<n>]...
+                  [--section-align <name>=<n>]... [--e-flags <hex>]
                   <objcopy> <out.o> <compiler command...>
 (the compiler command must write <out.o>; with --unaligned-words it must be
 `<compiler> ... -c ... -o <out.o> ... <source>`, the source last)
@@ -365,8 +372,10 @@ def main() -> None:
     cwd = None
     depfile = None
     aligns = []
+    e_flags = None
     while argv and argv[0] in ("--rename-section", "--drop-function", "--unaligned-words",
-                               "--linkonce-symbols", "--cwd", "--depfile", "--section-align"):
+                               "--linkonce-symbols", "--cwd", "--depfile", "--section-align",
+                               "--e-flags"):
         if argv[0] in ("--unaligned-words", "--linkonce-symbols"):
             unaligned = unaligned or argv[0] == "--unaligned-words"
             linkonce = linkonce or argv[0] == "--linkonce-symbols"
@@ -382,6 +391,11 @@ def main() -> None:
             if not re.fullmatch(r"\.?[\w.]+=\d+", argv[1]):
                 sys.exit(f"compile.py: --section-align {argv[1]}: expected <name>=<n>")
             aligns.append(argv[1])
+        elif argv[0] == "--e-flags":
+            try:
+                e_flags = int(argv[1], 16)
+            except ValueError:
+                sys.exit(f"compile.py: --e-flags {argv[1]}: expected a hexadecimal number")
         elif argv[0] == "--cwd":
             cwd = Path(argv[1])
             if not cwd.is_dir():
@@ -428,6 +442,11 @@ def main() -> None:
             # an empty section of the old name is removed above, not renamed
             args += ["--rename-section", rename if "," in rename else f"{rename},alloc,load,data,contents"]
         subprocess.run(args + [str(out)], check=True)
+        if e_flags is not None:
+            with open(out, "r+b") as f:
+                endian = "<I" if f.read(6)[5] == 1 else ">I"  # EI_DATA
+                f.seek(0x24)  # e_flags of a 32-bit ELF header
+                f.write(struct.pack(endian, e_flags))
     except BaseException:
         # never leave the compiler's raw object behind as an up-to-date output
         out.unlink(missing_ok=True)
