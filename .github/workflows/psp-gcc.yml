@@ -1,0 +1,102 @@
+name: psp-gcc release
+
+# Manual run: build an old homebrew PSP C compiler (cc1, driver) and its assembler
+# (gas) for Linux and Windows from GNU GCC / binutils releases with the public
+# Allegrex patches of the ps2dev psptoolchain svn mirror (badboy/ps2dev-psptoolchain),
+# then publish them as release `psp-gcc-<gcc>-<ref>` with the exact sources they were
+# built from (GNU tarballs, patches, this build script). Old GCC needs an old host
+# compiler: everything is built in an Ubuntu 14.04 container, the Windows binaries
+# with MinGW-w64 (Canadian cross). The three programs sit in one folder: give it to
+# the driver with -B<folder>/.
+
+on:
+  workflow_dispatch:
+    inputs:
+      gcc:
+        description: GCC release
+        default: 4.1.0
+      binutils:
+        description: binutils release
+        default: 2.16.1
+      ref:
+        description: ps2dev psptoolchain commit holding both patches
+        default: 7be303fec4
+      gcc_patch:
+        description: path of the GCC patch at that commit
+        default: patches/gcc-4.1.0-PSP.patch
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build
+        run: |
+          mkdir -p out
+          cat > build.sh <<'EOS'
+          set -e
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends build-essential wget ca-certificates patch \
+            flex bison texinfo zip gcc-mingw-w64-i686 binutils-mingw-w64-i686 >/dev/null
+          gv=$1; bv=$2; ref=$3; gp=$4
+          repo=https://raw.githubusercontent.com/badboy/ps2dev-psptoolchain/$ref
+          HF="-O2 -g0 -std=gnu89 -fcommon -w"
+          mkdir -p /out/src && cd /out/src
+          wget -q "https://ftp.gnu.org/gnu/binutils/binutils-$bv.tar.bz2"
+          wget -q -O "binutils-$bv-PSP.patch" "$repo/patches/binutils-$bv-PSP.patch"
+          wget -q "https://ftp.gnu.org/gnu/gcc/gcc-$gv/gcc-$gv.tar.bz2"
+          wget -q -O "$(basename "$gp")" "$repo/$gp"
+          cp /build.sh .
+          cd /tmp
+          tar -xjf "/out/src/binutils-$bv.tar.bz2"; (cd "binutils-$bv" && patch -p1 -s < "/out/src/binutils-$bv-PSP.patch")
+          tar -xjf "/out/src/gcc-$gv.tar.bz2"; (cd "gcc-$gv" && patch -p1 -s -F3 < "/out/src/$(basename "$gp")" || true)
+
+          for host in x86_64-linux-gnu i686-w64-mingw32; do
+            if [ $host = x86_64-linux-gnu ]; then sys=linux; x=; else sys=windows; x=.exe; fi
+            dest=/tmp/pkg-$sys/psp-gcc-$gv; mkdir -p $dest
+            mkdir /tmp/bu-$sys && cd /tmp/bu-$sys
+            CFLAGS="$HF" MAKEINFO=true /tmp/binutils-$bv/configure --build=x86_64-linux-gnu \
+              --host=$host --target=psp --prefix=/opt/psp --disable-werror --disable-nls >/dev/null
+            make -j4 all-gas MAKEINFO=true >/dev/null 2>gas.err || { tail -n 60 gas.err; exit 1; }
+            cp gas/as-new$x $dest/as$x
+            mkdir /tmp/gb-$sys && cd /tmp/gb-$sys
+            CFLAGS="$HF" CC_FOR_BUILD=gcc MAKEINFO=true /tmp/gcc-$gv/configure \
+              --build=x86_64-linux-gnu --host=$host --target=psp --prefix=/opt/psp \
+              --enable-languages=c --with-newlib --without-headers --disable-shared \
+              --disable-libssp --disable-nls --disable-threads >/dev/null
+            make -j4 configure-gcc all-build-libiberty all-libiberty all-libcpp MAKEINFO=true CC_FOR_BUILD=gcc \
+              >/dev/null 2>libs.err || { tail -n 60 libs.err; exit 1; }
+            make -j4 -C gcc cc1$x xgcc$x MAKEINFO=true CC_FOR_BUILD=gcc >/dev/null 2>gcc.err \
+              || { tail -n 80 gcc.err; exit 1; }
+            cp gcc/cc1$x $dest/cc1$x
+            cp gcc/xgcc$x $dest/psp-gcc$x
+          done
+          strip /tmp/pkg-linux/psp-gcc-$gv/*
+          i686-w64-mingw32-strip /tmp/pkg-windows/psp-gcc-$gv/*.exe
+          (cd /tmp/pkg-linux && tar -czf /out/psp-gcc-$gv-linux.tar.gz psp-gcc-$gv)
+          (cd /tmp/pkg-windows && zip -qr /out/psp-gcc-$gv-windows.zip psp-gcc-$gv)
+          /tmp/pkg-linux/psp-gcc-$gv/psp-gcc --version | head -n 1
+          EOS
+          docker run --rm -v "$PWD/out:/out" -v "$PWD/build.sh:/build.sh" ubuntu:14.04 \
+            bash /build.sh "${{ inputs.gcc }}" "${{ inputs.binutils }}" "${{ inputs.ref }}" "${{ inputs.gcc_patch }}"
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: psp-gcc-${{ inputs.gcc }}-${{ inputs.ref }}
+        run: |
+          cat > notes.md <<EOF
+          GCC ${{ inputs.gcc }} (C only: cc1 and the driver) and GNU as from binutils ${{ inputs.binutils }}
+          for target \`psp\`, with the Allegrex patches of ps2dev psptoolchain commit
+          ${{ inputs.ref }} (https://github.com/badboy/ps2dev-psptoolchain). Linux x86-64 and
+          Windows (MinGW-w64) builds; give the folder to the driver with \`-B<folder>/\`.
+
+          Free software under the GNU GPL. Corresponding sources: the \`src/\` assets of this
+          release (GNU release tarballs, the patches, and the build script run by
+          \`.github/workflows/psp-gcc.yml\` of this repository).
+          EOF
+          sudo chown -R "$USER" out
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "$TAG" --notes-file notes.md \
+            out/psp-gcc-*.tar.gz out/psp-gcc-*.zip out/src/*
