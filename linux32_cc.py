@@ -8,17 +8,18 @@ through WSL on Windows.
 Windows drives mounted in WSL (their 64-bit inode numbers make `stat` fail with
 "Value too large for defined data type"). So the compiler is copied once to
 `~/.cache/psp-decomp-tools/` of the default WSL distribution, and each compilation
-runs in a temporary directory there: the source and the `-I` directories (paths
-relative to the current directory) go in through a tar on the standard input, the
-object comes back on the standard output. A header outside the `-I` directories is
-not found. WSL needs the 32-bit C library (Debian, Ubuntu: `libc6:i386`).
+runs in a temporary directory there: the source and the headers (`.h`, `.inc`) of the
+`-I` directories go in through a tar on the standard input, the object comes back on
+the standard output. The `-I` directories are under the current directory; a source
+outside it is sent under its file name. A header elsewhere is not found. WSL needs the 32-bit C library (Debian, Ubuntu: `libc6:i386`).
 """
 
 import io
+import os
 import subprocess
 import sys
 import tarfile
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 DRIVER = "bin/psp-gcc"
 # $1: compiler directory (WSL path), $2: its name; then the compiler's arguments.
@@ -65,13 +66,21 @@ def through_wsl(folder: Path, args: list[str]) -> int:
     at = args.index("-o")
     out = Path(args[at + 1])
     args = args[:at] + args[at + 2:]
-    source = relative(args[-1])
-    includes = [relative(a[2:]) for a in args if a.startswith("-I") and len(a) > 2]
+    inside = Path(args[-1]).resolve().is_relative_to(Path.cwd().resolve())
+    source = relative(args[-1]) if inside else Path(args[-1]).name
+    files = {source: Path(args[-1])}
+    for a in args:
+        if a.startswith("-I") and len(a) > 2:
+            for folder_, _, names in os.walk(relative(a[2:])):
+                for name in names:
+                    if name.endswith((".h", ".inc")):
+                        path = Path(folder_, name)
+                        files[path.as_posix()] = path
     args = [f"-I{relative(a[2:])}" if a.startswith("-I") and len(a) > 2 else a for a in args[:-1]]
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode="w") as tar:
-        for name in dict.fromkeys(includes + [source]):
-            tar.add(name, arcname=str(PurePosixPath(name)))
+        for name, path in files.items():
+            tar.add(path, arcname=name)
     full = folder.resolve()
     linux = f"/mnt/{full.drive[0].lower()}{full.as_posix()[2:]}"
     result = subprocess.run(["wsl.exe", "-e", "sh", "-c", SCRIPT, "sh", linux, full.name, *args, source],
