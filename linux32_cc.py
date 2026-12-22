@@ -10,7 +10,8 @@ Windows drives mounted in WSL (their 64-bit inode numbers make `stat` fail with
 `~/.cache/psp-decomp-tools/` of the default WSL distribution, and each compilation
 runs in a temporary directory there: the source and the headers (`.h`, `.inc`) of the
 `-I` directories go in through a tar on the standard input, the object comes back on
-the standard output. The `-I` directories are under the current directory; a source
+the standard output (its size on a first line), then the dependency file if `-MF <file>`
+asks for one. The `-I` directories are under the current directory; a source
 outside it is sent under its file name. A header elsewhere is not found. WSL needs the 32-bit C library (Debian, Ubuntu: `libc6:i386`).
 """
 
@@ -39,7 +40,9 @@ fi
 cd "$work"
 tar -xmf -
 "$cc/bin/psp-gcc" "$@" -o .out.o >&2
+wc -c < .out.o
 cat .out.o
+if [ -f .out.d ]; then cat .out.d; fi
 """
 
 
@@ -66,6 +69,11 @@ def through_wsl(folder: Path, args: list[str]) -> int:
     at = args.index("-o")
     out = Path(args[at + 1])
     args = args[:at] + args[at + 2:]
+    depfile = None
+    if "-MF" in args:
+        at = args.index("-MF")
+        depfile = Path(args[at + 1])
+        args[at + 1] = ".out.d"
     inside = Path(args[-1]).resolve().is_relative_to(Path.cwd().resolve())
     source = relative(args[-1]) if inside else Path(args[-1]).name
     files = {source: Path(args[-1])}
@@ -87,7 +95,10 @@ def through_wsl(folder: Path, args: list[str]) -> int:
                             input=data.getvalue(), capture_output=True)
     show(result.stderr)
     if result.returncode == 0:
-        out.write_bytes(result.stdout)
+        size, _, rest = result.stdout.partition(b"\n")
+        out.write_bytes(rest[:int(size)])
+        if depfile:
+            depfile.write_bytes(rest[int(size):])
     return result.returncode
 
 

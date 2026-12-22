@@ -30,7 +30,8 @@ to the compilation and writes `<file>` in the form ninja reads (`depfile = $out.
 `deps = gcc`): the headers the source includes, as paths relative to the build's
 directory wherever the compiler ran (`--cwd`, a Linux compiler under WSL: `/mnt/<x>/`
 becomes `<X>:/`). Headers that do not exist on this machine (the compiler's own, in
-its Linux install) are left out.
+its Linux install) are left out. `--depfile-mw <file>` does the same with a Metrowerks
+compiler (`-gccdep -MD`, which writes `<object>.d` next to the object).
 
 A third-party source kept unmodified may hold functions the original link dropped
 (unused ones): `--drop-function <name>` removes the function's own section from the
@@ -197,11 +198,17 @@ def in_dir(command: list[str], out: Path, cwd: Path) -> list[str]:
     return result
 
 
-def write_depfile(raw: Path, depfile: Path, target: str, cwd: Path | None) -> None:
+def write_depfile(raw: Path, depfile: Path, target: str, cwd: Path | None, mw: bool = False) -> None:
     """Turn the compiler's dependency file into ninja's (module docstring)."""
     text = raw.read_text(encoding="utf-8", errors="replace").replace("\\\n", " ")
     raw.unlink(missing_ok=True)
-    names = re.findall(r"(?:[^\s\\]|\\.)+", text.partition(": ")[2])
+    if mw:
+        # one name a line, Windows paths, nothing escaped (wibo shows `/` as `Z:`)
+        names = [re.sub(r"^[Zz]:(?=/)", "", n.strip().replace("\\", "/")) if os.name != "nt"
+                 else n.strip().replace("\\", "/")
+                 for n in text.partition(": ")[2].replace("  ", "\n").replace("\t", "\n").split("\n") if n.strip()]
+    else:
+        names = re.findall(r"(?:[^\s\\]|\\.)+", text.partition(": ")[2])
     root = Path.cwd().resolve()
     base = (cwd or root).resolve()
     deps = []
@@ -371,10 +378,12 @@ def main() -> None:
     linkonce = False
     cwd = None
     depfile = None
+    depfile_mw = False
     aligns = []
     e_flags = None
     while argv and argv[0] in ("--rename-section", "--drop-function", "--unaligned-words",
-                               "--linkonce-symbols", "--cwd", "--depfile", "--section-align",
+                               "--linkonce-symbols", "--cwd", "--depfile", "--depfile-mw",
+                               "--section-align",
                                "--e-flags"):
         if argv[0] in ("--unaligned-words", "--linkonce-symbols"):
             unaligned = unaligned or argv[0] == "--unaligned-words"
@@ -385,8 +394,9 @@ def main() -> None:
             sys.exit(f"compile.py: {argv[0]}: value missing")
         if argv[0] == "--drop-function":
             dropped.append(argv[1])
-        elif argv[0] == "--depfile":
+        elif argv[0] in ("--depfile", "--depfile-mw"):
             depfile = Path(argv[1]).resolve()
+            depfile_mw = argv[0] == "--depfile-mw"
         elif argv[0] == "--section-align":
             if not re.fullmatch(r"\.?[\w.]+=\d+", argv[1]):
                 sys.exit(f"compile.py: --section-align {argv[1]}: expected <name>=<n>")
@@ -419,15 +429,19 @@ def main() -> None:
         # first step of --unaligned-words keeps every flag
         if "-c" not in command:
             sys.exit("compile.py: --depfile: the command needs -c")
-        raw = depfile.with_name(depfile.name + ".raw")
         at = command.index("-c")
-        command[at:at] = ["-MD", "-MF", str(raw)]
+        if depfile_mw:
+            raw = out.with_suffix(".d")
+            command[at:at] = ["-gccdep", "-MD"]
+        else:
+            raw = depfile.with_name(depfile.name + ".raw")
+            command[at:at] = ["-MD", "-MF", str(raw)]
     code = (compile_unaligned_words(command, out, cwd) if unaligned
             else subprocess.run(command, cwd=cwd).returncode)
     if code:
         sys.exit(code)
     if depfile:
-        write_depfile(raw, depfile, Path(argv[1]).as_posix(), cwd)
+        write_depfile(raw, depfile, Path(argv[1]).as_posix(), cwd, depfile_mw)
     try:
         if linkonce:
             linkonce_symbols(out)
