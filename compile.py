@@ -251,7 +251,8 @@ def mark_dropped(path: Path, functions: list[str]) -> bool:
     """Rename to `<name>.dropped` the sections objcopy must remove; False if none.
 
     - every empty allocated section;
-    - the section that holds each of `functions`, the relocation sections that apply
+    - the section that holds each of `functions` (all its symbols must be in the
+      list), the relocation sections that apply
       to a marked section, and the non-allocated sections whose relocations refer to
       a symbol of a marked section (Metrowerks' per-function `.mwcats`). An allocated
       section that refers to a dropped function is an error: the function is used;
@@ -288,7 +289,7 @@ def mark_dropped(path: Path, functions: list[str]) -> bool:
             found = [shndx for shndx, names in code.items() if function in names]
             if len(found) != 1:
                 sys.exit(f"compile.py: --drop-function {function}: {len(found)} symbols in {path}")
-            if len(code[found[0]]) != 1:
+            if not set(code[found[0]]) <= set(functions):
                 sys.exit(f"compile.py: --drop-function {function}: its section holds other symbols")
             marked.add(found[0])
         grown = True
