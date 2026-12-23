@@ -54,7 +54,7 @@ Tools
 | `prx_reloc.py` | Move PRX segment-relative references to absolute form and back (splat, then the build) |
 | `reloc_overrides.py` | `MIPS_NONE` overrides for constants spimdisasm mistook for addresses (PRX only) |
 | `vfpu_words.py`, `assemble.py` | Assemble splat output with GNU as: VFPU and Allegrex-only instructions become `.word` |
-| `compile.py` | Run a compiler, then drop empty allocated sections; `--depfile`: header dependencies for ninja (GCC `-MD`; `--depfile-mw` for a Metrowerks compiler), also for a compiler run in another directory or under WSL |
+| `compile.py` | Run a compiler, then drop empty allocated sections; `--extern-function`: compile a function for what the compiler learns from it, link the one of another object; `--depfile`: header dependencies for ninja (GCC `-MD`; `--depfile-mw` for a Metrowerks compiler), also for a compiler run in another directory or under WSL |
 | `linux32_cc.py` | Run a 32-bit Linux GCC (the psp-gcc archives of decomp.me): directly on Linux, through WSL on Windows with the files sent through a temporary directory there |
 | `link.py` | Run GNU ld on a splat script with short object names: same ELF, 6 to 10 times faster on modules of 1,400 to 2,700 objects, where ld spends its time comparing long paths |
 | `lmgr_patch.py` | Let Metrowerks compilers run natively on Windows (FLEXlm checkout stubbed, as wibo does); applied by `download_tool.py` |

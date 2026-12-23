@@ -41,6 +41,12 @@ be a data object with a section of its own (an unused table or version string). 
 local data that only dropped sections refer to (their strings, constants and jump
 tables) goes with them.
 
+`--extern-function <name>` is for a function that another object of the link holds, but
+that this source must define too, because the compiler uses what it knows of the body
+(Metrowerks keeps an argument register across a call to a static function defined
+earlier in the file). The calls are bound to a new undefined symbol <name>, then the
+function is removed as by `--drop-function`: the link must define <name>.
+
 A GCC built with the Sony binutils 2.14 assembler of the PSP SDK 1.3.1 (`allegrex
 (mips2)`) cannot assemble the unaligned loads and stores `lwl`, `lwr`, `swl`, `swr`
 that GCC emits for copies of unaligned structures, though the Allegrex has them:
@@ -77,6 +83,7 @@ of the other objects of the link keep the disassembly as it was; the image is th
 same either way.
 
 usage: compile.py [--rename-section <old>=<new>[,<flags>]]... [--drop-function <name>]...
+                  [--extern-function <name>]...
                   [--unaligned-words] [--linkonce-symbols] [--cwd <dir>]
                   [--section-align <name>=<n>]... [--e-flags <hex>]
                   <objcopy> <out.o> <compiler command...>
@@ -247,6 +254,46 @@ def compile_unaligned_words(command: list[str], out: Path, cwd: Path | None = No
         asm.unlink(missing_ok=True)
 
 
+def extern_functions(path: Path, functions: list[str]) -> None:
+    """Bind the references to each of `functions`, from the other allocated sections, to
+    a new undefined global symbol of the same name (module docstring). The new symbols
+    go at the end of the symbol table, after the local ones, as ELF requires."""
+    d = bytearray(path.read_bytes())
+    shoff, = struct.unpack_from("<I", d, 0x20)
+    shentsize, shnum = struct.unpack_from("<HH", d, 0x2E)
+    headers = [list(struct.unpack_from("<10I", d, shoff + i * shentsize)) for i in range(shnum)]
+    symtab = next(i for i, h in enumerate(headers) if h[1] == SHT_SYMTAB)
+    offset, size, strtab = headers[symtab][4], headers[symtab][5], headers[symtab][6]
+    table = bytearray(d[offset:offset + size])
+    symbols = [struct.unpack_from("<IIIBBH", table, k * 16) for k in range(size // 16)]
+
+    def string(at: int) -> str:
+        start = headers[strtab][4] + at
+        return d[start:d.index(b"\0", start)].decode()
+
+    for function in functions:
+        found = [k for k, s in enumerate(symbols)
+                 if s[3] & 0xF == STT_FUNC and 0 < s[5] < shnum and string(s[0]) == function]
+        if len(found) != 1:
+            sys.exit(f"compile.py: --extern-function {function}: {len(found)} symbols in {path}")
+        old, new, bound = found[0], len(table) // 16, 0
+        for h in headers:
+            if h[1] != SHT_REL or not headers[h[7]][2] & SHF_ALLOC or h[7] == symbols[old][5]:
+                continue
+            for k in range(h[5] // 8):
+                info, = struct.unpack_from("<I", d, h[4] + k * 8 + 4)
+                if info >> 8 == old:
+                    struct.pack_into("<I", d, h[4] + k * 8 + 4, new << 8 | info & 0xFF)
+                    bound += 1
+        if not bound:
+            sys.exit(f"compile.py: --extern-function {function}: nothing in {path} refers to it")
+        table += struct.pack("<IIIBBH", symbols[old][0], 0, 0, STB_GLOBAL << 4, 0, 0)
+    headers[symtab][4], headers[symtab][5] = len(d) + -len(d) % 4, len(table)
+    d += bytes(-len(d) % 4) + table
+    struct.pack_into("<10I", d, shoff + symtab * shentsize, *headers[symtab])
+    path.write_bytes(d)
+
+
 def mark_dropped(path: Path, functions: list[str]) -> bool:
     """Rename to `<name>.dropped` the sections objcopy must remove; False if none.
 
@@ -375,6 +422,7 @@ def main() -> None:
     argv = sys.argv[1:]
     renames = []
     dropped = []
+    externs = []
     unaligned = False
     linkonce = False
     cwd = None
@@ -382,7 +430,8 @@ def main() -> None:
     depfile_mw = False
     aligns = []
     e_flags = None
-    while argv and argv[0] in ("--rename-section", "--drop-function", "--unaligned-words",
+    while argv and argv[0] in ("--rename-section", "--drop-function", "--extern-function",
+                               "--unaligned-words",
                                "--linkonce-symbols", "--cwd", "--depfile", "--depfile-mw",
                                "--section-align",
                                "--e-flags"):
@@ -395,6 +444,8 @@ def main() -> None:
             sys.exit(f"compile.py: {argv[0]}: value missing")
         if argv[0] == "--drop-function":
             dropped.append(argv[1])
+        elif argv[0] == "--extern-function":
+            externs.append(argv[1])
         elif argv[0] in ("--depfile", "--depfile-mw"):
             depfile = Path(argv[1]).resolve()
             depfile_mw = argv[0] == "--depfile-mw"
@@ -449,7 +500,9 @@ def main() -> None:
         args = [str(Path(objcopy).resolve()), "--wildcard", "--globalize-symbol=__sti__*"]
         if unaligned and restore_unaligned(out):
             args.append(f"--strip-symbol={UNALIGNED_LABEL}*")
-        if mark_dropped(out, dropped):
+        if externs:
+            extern_functions(out, externs)
+        if mark_dropped(out, dropped + externs):
             args += ["--remove-section", f"*{DROPPED}"]
         for align in aligns:
             args += ["--set-section-alignment", align]
