@@ -69,7 +69,7 @@ BASE_CLASS = {
     "void": "void",
     "char": "char",  # signedness depends on the compiler: compared by size only
     "s8": "s8", "signed char": "s8",
-    "u8": "u8", "unsigned char": "u8",
+    "u8": "u8", "unsigned char": "u8", "bool": "u8",
     "s16": "s16", "short": "s16", "signed short": "s16", "short int": "s16",
     "u16": "u16", "unsigned short": "u16", "unsigned short int": "u16",
     "s32": "w32", "int": "w32", "signed": "w32", "signed int": "w32", "long": "w32",
