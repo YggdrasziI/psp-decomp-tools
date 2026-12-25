@@ -82,10 +82,19 @@ disassemble that ELF (prototypes.py) then decode some words differently. The fla
 of the other objects of the link keep the disassembly as it was; the image is the
 same either way.
 
+`--plain-members <regex>` is for a class whose member functions have no known name and
+are called by their address (`Foo::func_08801234`), in a project whose split names the
+symbols so: a Metrowerks object holds `func_08801234__3FooFv`. Each symbol, defined or
+undefined, whose name before the class matches <regex> as a whole gets that name alone.
+Only members are renamed (`__`, the length of the class name, that name, `F` or `CF`), not
+overloaded free functions; two members that would get the same name stop the build.
+The link then no longer tells a member from a free function of the same name: the
+sources must agree on which one it is.
+
 usage: compile.py [--rename-section <old>=<new>[,<flags>]]... [--drop-function <name>]...
                   [--extern-function <name>]...
                   [--unaligned-words] [--linkonce-symbols] [--cwd <dir>]
-                  [--section-align <name>=<n>]... [--e-flags <hex>]
+                  [--section-align <name>=<n>]... [--e-flags <hex>] [--plain-members <regex>]
                   <objcopy> <out.o> <compiler command...>
 (the compiler command must write <out.o>; with --unaligned-words it must be
 `<compiler> ... -c ... -o <out.o> ... <source>`, the source last)
@@ -416,6 +425,33 @@ def linkonce_symbols(path: Path) -> None:
         path.write_bytes(d)
 
 
+def plain_members(path: Path, name: str) -> list[tuple[str, str]]:
+    """(symbol, member name) of the member functions named <name> (module docstring)."""
+    data = path.read_bytes()
+    if data[:4] != b"\x7fELF":
+        sys.exit(f"compile.py: {path}: not an ELF object")
+    endian = "<" if data[5] == 1 else ">"
+    shoff, = struct.unpack_from(endian + "I", data, 0x20)
+    shentsize, shnum = struct.unpack_from(endian + "HH", data, 0x2E)
+    sections = [struct.unpack_from(endian + "10I", data, shoff + i * shentsize) for i in range(shnum)]
+    found = {}
+    for _, kind, _, _, offset, size, link, _, _, entsize in sections:
+        if kind != SHT_SYMTAB:
+            continue
+        for at in range(offset, offset + size, entsize):
+            start = sections[link][4] + struct.unpack_from(endian + "I", data, at)[0]
+            symbol = data[start:data.index(0, start)].decode("latin1")
+            for m in re.finditer(r"__(\d+)", symbol):
+                end = m.end() + int(m.group(1))
+                if (re.fullmatch(name, symbol[:m.start()]) and end < len(symbol)
+                        and re.match(r"C?F", symbol[end:])):
+                    found[symbol] = symbol[:m.start()]
+                    break
+    if len(set(found.values())) != len(found):
+        sys.exit(f"compile.py: {path}: --plain-members: two members with one name: {sorted(found)}")
+    return sorted(found.items())
+
+
 def main() -> None:
     # Metrowerks drivers warn and stop without it; includes come from -I flags
     os.environ.setdefault("MWCIncludes", ".")
@@ -430,11 +466,12 @@ def main() -> None:
     depfile_mw = False
     aligns = []
     e_flags = None
+    members = None
     while argv and argv[0] in ("--rename-section", "--drop-function", "--extern-function",
                                "--unaligned-words",
                                "--linkonce-symbols", "--cwd", "--depfile", "--depfile-mw",
                                "--section-align",
-                               "--e-flags"):
+                               "--e-flags", "--plain-members"):
         if argv[0] in ("--unaligned-words", "--linkonce-symbols"):
             unaligned = unaligned or argv[0] == "--unaligned-words"
             linkonce = linkonce or argv[0] == "--linkonce-symbols"
@@ -458,6 +495,8 @@ def main() -> None:
                 e_flags = int(argv[1], 16)
             except ValueError:
                 sys.exit(f"compile.py: --e-flags {argv[1]}: expected a hexadecimal number")
+        elif argv[0] == "--plain-members":
+            members = argv[1]
         elif argv[0] == "--cwd":
             cwd = Path(argv[1])
             if not cwd.is_dir():
@@ -504,6 +543,9 @@ def main() -> None:
             extern_functions(out, externs)
         if mark_dropped(out, dropped + externs):
             args += ["--remove-section", f"*{DROPPED}"]
+        if members:
+            for symbol, plain in plain_members(out, members):
+                args += ["--redefine-sym", f"{symbol}={plain}"]
         for align in aligns:
             args += ["--set-section-alignment", align]
         for rename in renames:
