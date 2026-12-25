@@ -101,7 +101,8 @@ the symbols the object does not have are skipped, and <name> goes through
 object of the link holds the symbol (a virtual table that the project keeps as data,
 and that the compiler emits with the first virtual function of the class): where the
 object defines it, its references are bound to an undefined symbol and it is removed,
-as by `--extern-function`.
+as by `--extern-function`. The same for an inline destructor or constructor, that the
+compiler writes in every object that needs its address.
 
 usage: compile.py [--rename-section <old>=<new>[,<flags>]]... [--drop-function <name>]...
                   [--extern-function <name>]...
@@ -276,7 +277,7 @@ def compile_unaligned_words(command: list[str], out: Path, cwd: Path | None = No
         asm.unlink(missing_ok=True)
 
 
-def extern_functions(path: Path, functions: list[str]) -> None:
+def extern_functions(path: Path, functions: list[str], unused: tuple | list = ()) -> None:
     """Bind the references to each of `functions`, from the other allocated sections, to
     a new undefined global symbol of the same name (module docstring). The new symbols
     go at the end of the symbol table, after the local ones, as ELF requires."""
@@ -307,6 +308,8 @@ def extern_functions(path: Path, functions: list[str]) -> None:
                 if info >> 8 == old:
                     struct.pack_into("<I", d, h[4] + k * 8 + 4, new << 8 | info & 0xFF)
                     bound += 1
+        if not bound and function in unused:
+            continue
         if not bound:
             sys.exit(f"compile.py: --extern-function {function}: nothing in {path} refers to it")
         table += struct.pack("<IIIBBH", symbols[old][0], 0, 0, STB_GLOBAL << 4, 0, 0)
@@ -590,6 +593,7 @@ def main() -> None:
         sys.exit(code)
     if depfile:
         write_depfile(raw, depfile, Path(argv[1]).as_posix(), cwd, depfile_mw)
+    elsewhere = []
     try:
         if linkonce:
             linkonce_symbols(out)
@@ -602,7 +606,7 @@ def main() -> None:
             for symbol, name in pairs:
                 args += ["--redefine-sym", f"{symbol}={name}"]
         if externs:
-            extern_functions(out, externs)
+            extern_functions(out, externs, elsewhere)
         if mark_dropped(out, dropped + externs):
             args += ["--remove-section", f"*{DROPPED}"]
         if members:
