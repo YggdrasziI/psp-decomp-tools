@@ -93,10 +93,21 @@ overloaded free functions; two members that would get the same name stop the bui
 The link then no longer tells a member from a free function of the same name: the
 sources must agree on which one it is.
 
+`--symbol-names <file>` names the symbols of a C++ class that no source can name: its
+destructor (`__dt__3FooFv`), its virtual table (`__vt__3Foo`), `operator delete`
+(`__dl__FPv`). Each line of <file> (`#` starts a comment) is `<object symbol> <name>`;
+the symbols the object does not have are skipped, and <name> goes through
+`--plain-members` like the name of a member. With a third word, `extern`, another
+object of the link holds the symbol (a virtual table that the project keeps as data,
+and that the compiler emits with the first virtual function of the class): where the
+object defines it, its references are bound to an undefined symbol and it is removed,
+as by `--extern-function`.
+
 usage: compile.py [--rename-section <old>=<new>[,<flags>]]... [--drop-function <name>]...
                   [--extern-function <name>]...
                   [--unaligned-words] [--linkonce-symbols] [--cwd <dir>]
                   [--section-align <name>=<n>]... [--e-flags <hex>] [--plain-members <regex>]
+                  [--symbol-names <file>]
                   <objcopy> <out.o> <compiler command...>
 (the compiler command must write <out.o>; with --unaligned-words it must be
 `<compiler> ... -c ... -o <out.o> ... <source>`, the source last)
@@ -284,7 +295,7 @@ def extern_functions(path: Path, functions: list[str]) -> None:
 
     for function in functions:
         found = [k for k, s in enumerate(symbols)
-                 if s[3] & 0xF == STT_FUNC and 0 < s[5] < shnum and string(s[0]) == function]
+                 if s[3] & 0xF in (STT_FUNC, STT_OBJECT) and 0 < s[5] < shnum and string(s[0]) == function]
         if len(found) != 1:
             sys.exit(f"compile.py: --extern-function {function}: {len(found)} symbols in {path}")
         old, new, bound = found[0], len(table) // 16, 0
@@ -454,6 +465,47 @@ def plain_members(path: Path, name: str) -> list[tuple[str, str]]:
     return sorted(found.items())
 
 
+def read_symbols(path: Path) -> dict[str, bool]:
+    """The symbols of an object: name -> defined in one of its sections."""
+    data = path.read_bytes()
+    if data[:4] != b"\x7fELF":
+        sys.exit(f"compile.py: {path}: not an ELF object")
+    endian = "<" if data[5] == 1 else ">"
+    shoff, = struct.unpack_from(endian + "I", data, 0x20)
+    shentsize, shnum = struct.unpack_from(endian + "HH", data, 0x2E)
+    sections = [struct.unpack_from(endian + "10I", data, shoff + i * shentsize) for i in range(shnum)]
+    found = {}
+    for _, kind, _, _, offset, size, link, _, _, entsize in sections:
+        for at in range(offset, offset + size, entsize) if kind == SHT_SYMTAB else ():
+            name, _, _, _, _, section = struct.unpack_from(endian + "IIIBBH", data, at)
+            start = sections[link][4] + name
+            symbol = data[start:data.index(0, start)].decode("latin1")
+            found[symbol] = found.get(symbol, False) or 0 < section < 0xFF00
+    return found
+
+
+def symbol_names(path: Path, names: Path, members: str | None) -> tuple[list[tuple[str, str]], list[str]]:
+    """(symbol, name) of the symbols of the object listed in `names`, and those of them
+    that it defines though another object holds them (module docstring)."""
+    present, pairs, elsewhere = read_symbols(path), [], []
+    for number, line in enumerate(names.read_text(encoding="utf-8").splitlines(), 1):
+        words = line.split("#")[0].split()
+        if not words:
+            continue
+        if len(words) not in (2, 3) or words[2:] not in ([], ["extern"]):
+            sys.exit(f"{names}:{number}: expected <object symbol> <name> [extern]")
+        if words[0] not in present:
+            continue
+        name = words[1]
+        match = re.fullmatch(members, name) if members else None
+        if match and match.re.groups and match.group(1):
+            name = match.group(1)
+        pairs.append((words[0], name))
+        if words[2:] and present[words[0]]:
+            elsewhere.append(words[0])
+    return pairs, elsewhere
+
+
 def main() -> None:
     # Metrowerks drivers warn and stop without it; includes come from -I flags
     os.environ.setdefault("MWCIncludes", ".")
@@ -469,11 +521,12 @@ def main() -> None:
     aligns = []
     e_flags = None
     members = None
+    names = None
     while argv and argv[0] in ("--rename-section", "--drop-function", "--extern-function",
                                "--unaligned-words",
                                "--linkonce-symbols", "--cwd", "--depfile", "--depfile-mw",
                                "--section-align",
-                               "--e-flags", "--plain-members"):
+                               "--e-flags", "--plain-members", "--symbol-names"):
         if argv[0] in ("--unaligned-words", "--linkonce-symbols"):
             unaligned = unaligned or argv[0] == "--unaligned-words"
             linkonce = linkonce or argv[0] == "--linkonce-symbols"
@@ -499,6 +552,8 @@ def main() -> None:
                 sys.exit(f"compile.py: --e-flags {argv[1]}: expected a hexadecimal number")
         elif argv[0] == "--plain-members":
             members = argv[1]
+        elif argv[0] == "--symbol-names":
+            names = Path(argv[1])
         elif argv[0] == "--cwd":
             cwd = Path(argv[1])
             if not cwd.is_dir():
@@ -541,6 +596,11 @@ def main() -> None:
         args = [str(Path(objcopy).resolve()), "--wildcard", "--globalize-symbol=__sti__*"]
         if unaligned and restore_unaligned(out):
             args.append(f"--strip-symbol={UNALIGNED_LABEL}*")
+        if names:
+            pairs, elsewhere = symbol_names(out, names, members)
+            externs = externs + elsewhere
+            for symbol, name in pairs:
+                args += ["--redefine-sym", f"{symbol}={name}"]
         if externs:
             extern_functions(out, externs)
         if mark_dropped(out, dropped + externs):
