@@ -85,7 +85,9 @@ same either way.
 `--plain-members <regex>` is for a class whose member functions have no known name and
 are called by their address (`Foo::func_08801234`), in a project whose split names the
 symbols so: a Metrowerks object holds `func_08801234__3FooFv`. Each symbol, defined or
-undefined, whose name before the class matches <regex> as a whole gets that name alone.
+undefined, whose name before the class matches <regex> as a whole gets that name alone,
+or its first group when the regex has groups and the first one takes part in the match
+(a module that names the functions of another one without the suffix of that module).
 Only members are renamed (`__`, the length of the class name, that name, `F` or `CF`), not
 overloaded free functions; two members that would get the same name stop the build.
 The link then no longer tells a member from a free function of the same name: the
@@ -443,9 +445,9 @@ def plain_members(path: Path, name: str) -> list[tuple[str, str]]:
             symbol = data[start:data.index(0, start)].decode("latin1")
             for m in re.finditer(r"__(\d+)", symbol):
                 end = m.end() + int(m.group(1))
-                if (re.fullmatch(name, symbol[:m.start()]) and end < len(symbol)
-                        and re.match(r"C?F", symbol[end:])):
-                    found[symbol] = symbol[:m.start()]
+                member = re.fullmatch(name, symbol[:m.start()])
+                if member and end < len(symbol) and re.match(r"C?F", symbol[end:]):
+                    found[symbol] = (member.group(1) if member.re.groups else None) or member.group(0)
                     break
     if len(set(found.values())) != len(found):
         sys.exit(f"compile.py: {path}: --plain-members: two members with one name: {sorted(found)}")
