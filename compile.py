@@ -105,12 +105,14 @@ as by `--extern-function`. The same for an inline destructor or constructor, tha
 compiler writes in every object that needs its address; a fourth word then names the
 object of the project that holds it (its file name up to the first dot), where it stays
 and is made global (Metrowerks gives it a binding of its own, 13, that objcopy makes local).
+Given twice, the lines of the second file replace those of the first one for the same
+symbol: a module that has its own copy of a table or of an inline function.
 
 usage: compile.py [--rename-section <old>=<new>[,<flags>]]... [--drop-function <name>]...
                   [--extern-function <name>]...
                   [--unaligned-words] [--linkonce-symbols] [--cwd <dir>]
                   [--section-align <name>=<n>]... [--e-flags <hex>] [--plain-members <regex>]
-                  [--symbol-names <file>]
+                  [--symbol-names <file>]...
                   <objcopy> <out.o> <compiler command...>
 (the compiler command must write <out.o>; with --unaligned-words it must be
 `<compiler> ... -c ... -o <out.o> ... <source>`, the source last)
@@ -503,17 +505,20 @@ def make_global(path: Path, functions: list[str]) -> None:
     path.write_bytes(d)
 
 
-def symbol_names(path: Path, names: Path, members: str | None) -> tuple[list[tuple[str, str]], list[str], list[str]]:
+def symbol_names(path: Path, names: list[Path], members: str | None) -> tuple[list[tuple[str, str]], list[str], list[str]]:
     """(symbol, name) of the symbols of the object listed in `names`, those of them that it
     defines though another object holds them, and those that it holds for the others
     (module docstring)."""
-    present, pairs, elsewhere, held = read_symbols(path), [], [], []
-    for number, line in enumerate(names.read_text(encoding="utf-8").splitlines(), 1):
-        words = line.split("#")[0].split()
-        if not words:
-            continue
-        if len(words) not in (2, 3, 4) or words[2:3] not in ([], ["extern"]):
-            sys.exit(f"{names}:{number}: expected <object symbol> <name> [extern [<object>]]")
+    present, pairs, elsewhere, held, lines = read_symbols(path), [], [], [], {}
+    for file in names:
+        for number, line in enumerate(file.read_text(encoding="utf-8").splitlines(), 1):
+            words = line.split("#")[0].split()
+            if not words:
+                continue
+            if len(words) not in (2, 3, 4) or words[2:3] not in ([], ["extern"]):
+                sys.exit(f"{file}:{number}: expected <object symbol> <name> [extern [<object>]]")
+            lines[words[0]] = words
+    for words in lines.values():
         if words[0] not in present:
             continue
         name = words[1]
@@ -541,7 +546,7 @@ def main() -> None:
     aligns = []
     e_flags = None
     members = None
-    names = None
+    names = []
     while argv and argv[0] in ("--rename-section", "--drop-function", "--extern-function",
                                "--unaligned-words",
                                "--linkonce-symbols", "--cwd", "--depfile", "--depfile-mw",
@@ -573,7 +578,7 @@ def main() -> None:
         elif argv[0] == "--plain-members":
             members = argv[1]
         elif argv[0] == "--symbol-names":
-            names = Path(argv[1])
+            names.append(Path(argv[1]))
         elif argv[0] == "--cwd":
             cwd = Path(argv[1])
             if not cwd.is_dir():
