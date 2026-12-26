@@ -70,8 +70,8 @@ symbol of a `.gnu.linkonce.t.<name>` section, from another section, is made a
 relocation against the global or weak symbol `<name>` when that symbol is defined at
 the start of the section, so the link resolves it to the copy it keeps.
 
-`--section-align <name>=<n>` sets the alignment of every section <name> of the
-object to <n> (mwcc writes one `.text` per function, one `.rodata` per jump table):
+`--section-align <name>=<n>` raises the alignment of every section <name> of the
+object to <n>, one that is already larger is kept (mwcc writes one `.text` per function, one `.rodata` per jump table):
 for a module whose original link starts each of them on that boundary, with zero
 words between them, while the compiler's sections are only 4-aligned.
 
@@ -491,6 +491,22 @@ def read_symbols(path: Path) -> dict[str, bool]:
     return found
 
 
+def align_sections(path: Path, aligns: list[str]) -> None:
+    """Raise the alignment of the sections of each `<name>=<n>` to n (a larger one is kept)."""
+    data = bytearray(path.read_bytes())
+    end = "<" if data[5] == 1 else ">"  # EI_DATA
+    table, = struct.unpack_from(end + "I", data, 0x20)  # e_shoff
+    size, count, names = struct.unpack_from(end + "3H", data, 0x2E)
+    strings, = struct.unpack_from(end + "I", data, table + names * size + 0x10)
+    wanted = {name: int(n) for name, n in (align.split("=") for align in aligns)}
+    for at in range(table, table + count * size, size):
+        start = strings + struct.unpack_from(end + "I", data, at)[0]
+        least = wanted.get(data[start:data.index(0, start)].decode())
+        if least and struct.unpack_from(end + "I", data, at + 0x20)[0] < least:
+            struct.pack_into(end + "I", data, at + 0x20, least)
+    path.write_bytes(data)
+
+
 def make_global(path: Path, functions: list[str]) -> None:
     """Give the symbols `functions` the global binding (they are after the local ones already)."""
     d = bytearray(path.read_bytes())
@@ -636,8 +652,8 @@ def main() -> None:
         if members:
             for symbol, plain in plain_members(out, members):
                 args += ["--redefine-sym", f"{symbol}={plain}"]
-        for align in aligns:
-            args += ["--set-section-alignment", align]
+        if aligns:
+            align_sections(out, aligns)
         for rename in renames:
             # an empty section of the old name is removed above, not renamed
             args += ["--rename-section", rename if "," in rename else f"{rename},alloc,load,data,contents"]
