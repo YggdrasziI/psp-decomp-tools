@@ -102,7 +102,9 @@ object of the link holds the symbol (a virtual table that the project keeps as d
 and that the compiler emits with the first virtual function of the class): where the
 object defines it, its references are bound to an undefined symbol and it is removed,
 as by `--extern-function`. The same for an inline destructor or constructor, that the
-compiler writes in every object that needs its address.
+compiler writes in every object that needs its address; a fourth word then names the
+object of the project that holds it (its file name up to the first dot), where it stays
+and is made global (Metrowerks gives it a binding of its own, 13, that objcopy makes local).
 
 usage: compile.py [--rename-section <old>=<new>[,<flags>]]... [--drop-function <name>]...
                   [--extern-function <name>]...
@@ -487,16 +489,31 @@ def read_symbols(path: Path) -> dict[str, bool]:
     return found
 
 
-def symbol_names(path: Path, names: Path, members: str | None) -> tuple[list[tuple[str, str]], list[str]]:
-    """(symbol, name) of the symbols of the object listed in `names`, and those of them
-    that it defines though another object holds them (module docstring)."""
-    present, pairs, elsewhere = read_symbols(path), [], []
+def make_global(path: Path, functions: list[str]) -> None:
+    """Give the symbols `functions` the global binding (they are after the local ones already)."""
+    d = bytearray(path.read_bytes())
+    shoff, = struct.unpack_from("<I", d, 0x20)
+    shentsize, shnum = struct.unpack_from("<HH", d, 0x2E)
+    headers = [struct.unpack_from("<10I", d, shoff + i * shentsize) for i in range(shnum)]
+    symtab = next(h for h in headers if h[1] == SHT_SYMTAB)
+    for at in range(symtab[4] + symtab[7] * 16, symtab[4] + symtab[5], 16):
+        start = headers[symtab[6]][4] + struct.unpack_from("<I", d, at)[0]
+        if d[start:d.index(0, start)].decode("latin1") in functions:
+            d[at + 12] = STB_GLOBAL << 4 | d[at + 12] & 0xF
+    path.write_bytes(d)
+
+
+def symbol_names(path: Path, names: Path, members: str | None) -> tuple[list[tuple[str, str]], list[str], list[str]]:
+    """(symbol, name) of the symbols of the object listed in `names`, those of them that it
+    defines though another object holds them, and those that it holds for the others
+    (module docstring)."""
+    present, pairs, elsewhere, held = read_symbols(path), [], [], []
     for number, line in enumerate(names.read_text(encoding="utf-8").splitlines(), 1):
         words = line.split("#")[0].split()
         if not words:
             continue
-        if len(words) not in (2, 3) or words[2:] not in ([], ["extern"]):
-            sys.exit(f"{names}:{number}: expected <object symbol> <name> [extern]")
+        if len(words) not in (2, 3, 4) or words[2:3] not in ([], ["extern"]):
+            sys.exit(f"{names}:{number}: expected <object symbol> <name> [extern [<object>]]")
         if words[0] not in present:
             continue
         name = words[1]
@@ -505,8 +522,8 @@ def symbol_names(path: Path, names: Path, members: str | None) -> tuple[list[tup
             name = match.group(1)
         pairs.append((words[0], name))
         if words[2:] and present[words[0]]:
-            elsewhere.append(words[0])
-    return pairs, elsewhere
+            (held if words[3:] == [path.name.split(".")[0]] else elsewhere).append(words[0])
+    return pairs, elsewhere, held
 
 
 def main() -> None:
@@ -601,7 +618,9 @@ def main() -> None:
         if unaligned and restore_unaligned(out):
             args.append(f"--strip-symbol={UNALIGNED_LABEL}*")
         if names:
-            pairs, elsewhere = symbol_names(out, names, members)
+            pairs, elsewhere, held = symbol_names(out, names, members)
+            if held:
+                make_global(out, held)
             externs = externs + elsewhere
             for symbol, name in pairs:
                 args += ["--redefine-sym", f"{symbol}={name}"]
