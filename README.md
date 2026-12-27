@@ -56,7 +56,7 @@ Tools
 | `vfpu_words.py`, `assemble.py` | Assemble splat output with GNU as: VFPU and Allegrex-only instructions become `.word` |
 | `compile.py` | Run a compiler, then drop empty allocated sections; `--extern-function`: compile a function for what the compiler learns from it, link the one of another object; `--depfile`: header dependencies for ninja (GCC `-MD`; `--depfile-mw` for a Metrowerks compiler), also for a compiler run in another directory or under WSL |
 | `linux32_cc.py` | Run a 32-bit Linux GCC (the psp-gcc archives of decomp.me): directly on Linux, through WSL on Windows with the files sent through a temporary directory there |
-| `splat_ext/` | splat segment types `init`, `ctor` and `fill` (`extensions_path`): the static initialiser of a Metrowerks C++ file and its entry in the list of the start-up code, linked from the C++ unit; `compile.py --static-init` names the function |
+| `splat_ext/` | splat segment types `init`, `ctor`, `vtables` and `fill` (`extensions_path`): the static initialiser of a Metrowerks C++ file and its entry in the list of the start-up code, and the virtual tables of its classes, linked from the C++ unit; `compile.py --static-init` names the function |
 | `link.py` | Run GNU ld on a splat script with short object names: same ELF, 6 to 10 times faster on modules of 1,400 to 2,700 objects, where ld spends its time comparing long paths |
 | `lmgr_patch.py` | Let Metrowerks compilers run natively on Windows (FLEXlm checkout stubbed, as wibo does); applied by `download_tool.py` |
 | `compiler_probe.py` | Compile a probe file and compare its `func_XXXXXXXX` functions with the original |
