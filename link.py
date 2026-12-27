@@ -12,6 +12,11 @@ order. Two paths now differ at their first characters. The file name is kept bec
 writes it in the symbol table: the ELF is the same as without the wrapper. The real
 paths are put back in the map file and in the messages of ld.
 
+It also gives each `(NOLOAD)` output section (`.bss`) the current address as its start:
+without an address, ld moves the start up to the largest alignment of the objects inside.
+The linker of Metrowerks does not: a `.bss` section declared aligned on 128 can start
+on 16, with its objects aligned one by one.
+
 usage: link.py <ld> <script> <map> <output> [ld arguments...]
 Files given with `-T` in the ld arguments are relative to the current directory.
 """
@@ -27,6 +32,7 @@ from pathlib import Path
 # No a, e, i, l, n, o, u: the ids never spell a reserved Windows name (con, nul, com1...).
 DIGITS = "0123456789bcdfghjkmpqrstvwxyz"
 OBJECT = re.compile(r"^(\s*)([^\s()*]+\.o)(?=\()", re.MULTILINE)
+NOLOAD = re.compile(r"^(\s*\.\w+) \(NOLOAD\) :", re.MULTILINE)
 SHORT = re.compile(rf"(?<![\w./\\-])([{DIGITS}]+/[^\s():]+\.o)\b")
 
 
@@ -69,7 +75,7 @@ def main() -> int:
         return m.group(1) + short[path]
 
     try:
-        text = OBJECT.sub(rename, script.read_text())
+        text = NOLOAD.sub(r"\1 . (NOLOAD) :", OBJECT.sub(rename, script.read_text()))
         (work / "script.ld").write_text(text, newline="\n")
         real = {v: k for k, v in short.items()}
 
