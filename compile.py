@@ -112,11 +112,17 @@ symbol: a module that has its own copy of a table or of an inline function.
 C++ file (section `.init`): the compiler calls it `__sinit_<file>`, padded with spaces.
 An object without one, or with several, stops the build.
 
+`--unused-function <regex>` removes the functions whose symbol matches <regex> as a whole and
+that nothing in the object refers to, as by `--drop-function` (a use of one stops the build): the
+linker of Metrowerks leaves out what nothing uses, GNU ld links the whole section. For the
+functions of a class that the compiler writes although each use is inline (the destructor of a base).
+
 usage: compile.py [--rename-section <old>=<new>[,<flags>]]... [--drop-function <name>]...
                   [--extern-function <name>]...
                   [--unaligned-words] [--linkonce-symbols] [--cwd <dir>]
                   [--section-align <name>=<n>]... [--e-flags <hex>] [--plain-members <regex>]
                   [--symbol-names <file>]... [--static-init <name>]
+                  [--unused-function <regex>]
                   <objcopy> <out.o> <compiler command...>
 (the compiler command must write <out.o>; with --unaligned-words it must be
 `<compiler> ... -c ... -o <out.o> ... <source>`, the source last)
@@ -568,11 +574,12 @@ def main() -> None:
     members = None
     names = []
     static_init = None
+    unused = None
     while argv and argv[0] in ("--rename-section", "--drop-function", "--extern-function",
                                "--unaligned-words",
                                "--linkonce-symbols", "--cwd", "--depfile", "--depfile-mw",
                                "--section-align",
-                               "--e-flags", "--plain-members", "--symbol-names", "--static-init"):
+                               "--e-flags", "--plain-members", "--symbol-names", "--static-init", "--unused-function"):
         if argv[0] in ("--unaligned-words", "--linkonce-symbols"):
             unaligned = unaligned or argv[0] == "--unaligned-words"
             linkonce = linkonce or argv[0] == "--linkonce-symbols"
@@ -602,6 +609,8 @@ def main() -> None:
             names.append(Path(argv[1]))
         elif argv[0] == "--static-init":
             static_init = argv[1]
+        elif argv[0] == "--unused-function":
+            unused = argv[1]
         elif argv[0] == "--cwd":
             cwd = Path(argv[1])
             if not cwd.is_dir():
@@ -652,6 +661,8 @@ def main() -> None:
             externs = externs + elsewhere
             for symbol, name in pairs:
                 args += ["--redefine-sym", f"{symbol}={name}"]
+        if unused:
+            dropped += [s for s, defined in read_symbols(out).items() if defined and re.fullmatch(unused, s)]
         if static_init:
             found = [s for s, defined in read_symbols(out).items() if defined and s.startswith("__sinit_")]
             if len(found) != 1:
