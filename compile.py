@@ -108,6 +108,10 @@ and is made global (Metrowerks gives it a binding of its own, 13, that objcopy m
 Given twice, the lines of the second file replace those of the first one for the same
 symbol: a module that has its own copy of a table or of an inline function.
 
+`--detached-section <section>` is for a unit whose <section> is linked into another module
+(detached.py): the symbols that this object holds there (the fourth word above) get the suffix
+`.detached`, and the references of the object to them are bound to an undefined symbol.
+
 `--static-init <name>` names the function that builds the global objects of a Metrowerks
 C++ file (section `.init`): the compiler calls it `__sinit_<file>`, padded with spaces.
 An object without one, or with several, stops the build.
@@ -118,7 +122,7 @@ linker of Metrowerks leaves out what nothing uses, GNU ld links the whole sectio
 functions of a class that the compiler writes although each use is inline (the destructor of a base).
 
 usage: compile.py [--rename-section <old>=<new>[,<flags>]]... [--drop-function <name>]...
-                  [--extern-function <name>]...
+                  [--extern-function <name>]... [--detached-section <section>]
                   [--unaligned-words] [--linkonce-symbols] [--cwd <dir>]
                   [--section-align <name>=<n>]... [--e-flags <hex>] [--plain-members <regex>]
                   [--symbol-names <file>]... [--static-init <name>]
@@ -144,6 +148,7 @@ R_MIPS_32 = 2
 # (Metrowerks: one `.text` per function), so they are renamed one by one, by header,
 # and objcopy removes that name
 DROPPED = ".dropped"
+DETACHED = ".detached"  # suffix of the symbols of --detached-section, read by detached.py
 
 UNALIGNED_OPS = {"lwl": 0x22, "lwr": 0x26, "swl": 0x2A, "swr": 0x2E}
 GPR_NAMES = ["zero", "at", "v0", "v1", "a0", "a1", "a2", "a3", "t0", "t1", "t2", "t3", "t4",
@@ -517,6 +522,40 @@ def align_sections(path: Path, aligns: list[str]) -> None:
     path.write_bytes(data)
 
 
+def detach(path: Path, section: str, names: list[str]) -> list[str]:
+    """Those of the symbols `names` that `section` holds: their references go to an undefined
+    symbol, and the symbol itself gets the suffix of detached.py. Returns them."""
+    d = bytearray(path.read_bytes())
+    shoff, = struct.unpack_from("<I", d, 0x20)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", d, 0x2E)
+    headers = [list(struct.unpack_from("<10I", d, shoff + i * shentsize)) for i in range(shnum)]
+
+    def string(table: int, offset: int) -> str:
+        start = headers[table][4] + offset
+        return d[start:d.index(b"\0", start)].decode("latin1")
+
+    symtab = next(h for h in headers if h[1] == SHT_SYMTAB)
+    table = headers[symtab[6]]
+    strings = bytearray(d[table[4]:table[4] + table[5]])
+    places = {}
+    for at in range(symtab[4], symtab[4] + symtab[5], 16):
+        offset, _, _, _, _, index = struct.unpack_from("<IIIBBH", d, at)
+        if 0 < index < shnum and string(shstrndx, headers[index][0]) == section and string(symtab[6], offset) in names:
+            places[string(symtab[6], offset)] = at
+    if not places:
+        return []
+    extern_functions(path, list(places), list(places))  # adds symbols after the others: the places stay
+    d = bytearray(path.read_bytes())
+    moved, = struct.unpack_from("<I", d, shoff + headers.index(symtab) * shentsize + 0x10)
+    for name, at in places.items():
+        struct.pack_into("<I", d, at - symtab[4] + moved, len(strings))
+        strings += (name + DETACHED).encode("latin1") + b"\0"
+    at = shoff + symtab[6] * shentsize
+    struct.pack_into("<II", d, at + 0x10, len(d), len(strings))
+    path.write_bytes(d + strings)
+    return list(places)
+
+
 def make_global(path: Path, functions: list[str]) -> None:
     """Give the symbols `functions` the global binding (they are after the local ones already)."""
     d = bytearray(path.read_bytes())
@@ -575,11 +614,13 @@ def main() -> None:
     names = []
     static_init = None
     unused = None
+    detached = None
     while argv and argv[0] in ("--rename-section", "--drop-function", "--extern-function",
                                "--unaligned-words",
                                "--linkonce-symbols", "--cwd", "--depfile", "--depfile-mw",
                                "--section-align",
-                               "--e-flags", "--plain-members", "--symbol-names", "--static-init", "--unused-function"):
+                               "--e-flags", "--plain-members", "--symbol-names", "--static-init", "--unused-function",
+                               "--detached-section"):
         if argv[0] in ("--unaligned-words", "--linkonce-symbols"):
             unaligned = unaligned or argv[0] == "--unaligned-words"
             linkonce = linkonce or argv[0] == "--linkonce-symbols"
@@ -611,6 +652,8 @@ def main() -> None:
             static_init = argv[1]
         elif argv[0] == "--unused-function":
             unused = argv[1]
+        elif argv[0] == "--detached-section":
+            detached = argv[1]
         elif argv[0] == "--cwd":
             cwd = Path(argv[1])
             if not cwd.is_dir():
@@ -658,9 +701,15 @@ def main() -> None:
             pairs, elsewhere, held = symbol_names(out, names, members)
             if held:
                 make_global(out, held)
+            apart = detach(out, detached, held) if detached else []
+            if detached and not apart:
+                sys.exit(f"compile.py: --detached-section {detached}: {out} holds no symbol there "
+                         "(fourth word of the lines of --symbol-names)")
             externs = externs + elsewhere
             for symbol, name in pairs:
                 args += ["--redefine-sym", f"{symbol}={name}"]
+                if symbol in apart:
+                    args += ["--redefine-sym", f"{symbol}{DETACHED}={name}{DETACHED}"]
         if unused:
             dropped += [s for s, defined in read_symbols(out).items() if defined and re.fullmatch(unused, s)]
         if static_init:
