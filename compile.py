@@ -108,11 +108,15 @@ and is made global (Metrowerks gives it a binding of its own, 13, that objcopy m
 Given twice, the lines of the second file replace those of the first one for the same
 symbol: a module that has its own copy of a table or of an inline function.
 
+`--static-init <name>` names the function that builds the global objects of a Metrowerks
+C++ file (section `.init`): the compiler calls it `__sinit_<file>`, padded with spaces.
+An object without one, or with several, stops the build.
+
 usage: compile.py [--rename-section <old>=<new>[,<flags>]]... [--drop-function <name>]...
                   [--extern-function <name>]...
                   [--unaligned-words] [--linkonce-symbols] [--cwd <dir>]
                   [--section-align <name>=<n>]... [--e-flags <hex>] [--plain-members <regex>]
-                  [--symbol-names <file>]...
+                  [--symbol-names <file>]... [--static-init <name>]
                   <objcopy> <out.o> <compiler command...>
 (the compiler command must write <out.o>; with --unaligned-words it must be
 `<compiler> ... -c ... -o <out.o> ... <source>`, the source last)
@@ -563,11 +567,12 @@ def main() -> None:
     e_flags = None
     members = None
     names = []
+    static_init = None
     while argv and argv[0] in ("--rename-section", "--drop-function", "--extern-function",
                                "--unaligned-words",
                                "--linkonce-symbols", "--cwd", "--depfile", "--depfile-mw",
                                "--section-align",
-                               "--e-flags", "--plain-members", "--symbol-names"):
+                               "--e-flags", "--plain-members", "--symbol-names", "--static-init"):
         if argv[0] in ("--unaligned-words", "--linkonce-symbols"):
             unaligned = unaligned or argv[0] == "--unaligned-words"
             linkonce = linkonce or argv[0] == "--linkonce-symbols"
@@ -595,6 +600,8 @@ def main() -> None:
             members = argv[1]
         elif argv[0] == "--symbol-names":
             names.append(Path(argv[1]))
+        elif argv[0] == "--static-init":
+            static_init = argv[1]
         elif argv[0] == "--cwd":
             cwd = Path(argv[1])
             if not cwd.is_dir():
@@ -645,6 +652,11 @@ def main() -> None:
             externs = externs + elsewhere
             for symbol, name in pairs:
                 args += ["--redefine-sym", f"{symbol}={name}"]
+        if static_init:
+            found = [s for s, defined in read_symbols(out).items() if defined and s.startswith("__sinit_")]
+            if len(found) != 1:
+                sys.exit(f"compile.py: --static-init {static_init}: {len(found)} __sinit_ functions in {out}")
+            args += ["--redefine-sym", f"{found[0]}={static_init}"]
         if externs:
             extern_functions(out, externs, elsewhere)
         if mark_dropped(out, dropped + externs):
