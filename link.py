@@ -22,11 +22,13 @@ Files given with `-T` in the ld arguments are relative to the current directory.
 """
 from __future__ import annotations
 
+import glob
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # No a, e, i, l, n, o, u: the ids never spell a reserved Windows name (con, nul, com1...).
@@ -62,9 +64,12 @@ def main() -> int:
     args = sys.argv[5:]
     args = [str(Path(a).resolve()) if i and args[i - 1] == "-T" else a for i, a in enumerate(args)]
 
-    work = output.with_name(output.name + ".link")
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
+    # A new name each time: Windows can keep a deleted folder for a while (a file in it
+    # still open in another program), and it cannot be created again until then.
+    output.parent.mkdir(parents=True, exist_ok=True)
+    for old in output.parent.glob(glob.escape(output.name) + ".*.link"):
+        shutil.rmtree(old, ignore_errors=True)
+    work = Path(tempfile.mkdtemp(prefix=output.name + ".", suffix=".link", dir=output.parent))
     short: dict[str, str] = {}
 
     def rename(m: re.Match) -> str:
